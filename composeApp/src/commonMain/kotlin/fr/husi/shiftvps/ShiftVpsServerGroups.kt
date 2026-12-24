@@ -86,20 +86,49 @@ internal suspend fun chooseConnectionProfile(
     return if (allowUnverified) ordered.firstOrNull()?.profileId else null
 }
 
+internal suspend fun chooseRecoveryProfile(
+    cluster: ServerCluster,
+    candidates: List<ServerCandidate>,
+    activeProfileId: Long,
+    probe: suspend (ServerCandidate) -> ServerProbeResult,
+): Long? {
+    if (activeProfileId !in cluster.profileIds) return null
+    // A standalone probe opens a fresh session, even for the currently selected endpoint.
+    val active = candidates.firstOrNull { it.profileId == activeProfileId } ?: return null
+    if (activeProfileId in cluster.directProfileIds && probe(active) is ServerProbeResult.Success) {
+        return activeProfileId
+    }
+    val remaining = if (activeProfileId in cluster.directProfileIds) {
+        candidates.filter { it.profileId != activeProfileId }
+    } else candidates
+    return chooseConnectionProfile(cluster, remaining, allowUnverified = false, probe = probe)
+}
+
 internal suspend fun assessActivePath(
     primaryTestUrl: String,
     checkActive: suspend (String) -> ServerProbeResult,
-): ShiftVpsConnectionHealth {
+): ShiftVpsConnectionHealth = when (val result = probeActivePath(primaryTestUrl, checkActive)) {
+    is ServerProbeResult.Success -> ShiftVpsConnectionHealth.Verified
+    is ServerProbeResult.Inconclusive -> if (result.reason in pathFailures) {
+        ShiftVpsConnectionHealth.Unreachable
+    } else ShiftVpsConnectionHealth.Unknown
+}
+
+private val pathFailures = setOf(
+    ServerProbeFailure.Timeout, ServerProbeFailure.Dns, ServerProbeFailure.Tls, ServerProbeFailure.Unknown,
+)
+
+internal suspend fun probeActivePath(
+    primaryTestUrl: String,
+    checkActive: suspend (String) -> ServerProbeResult,
+): ServerProbeResult {
     val urls = listOf(primaryTestUrl) + ShiftVpsPolicy.ALLOWED_PROBE_URLS.filter { it != primaryTestUrl }
-    for (url in urls) {
-        when (val result = checkActive(url)) {
-            is ServerProbeResult.Success -> return ShiftVpsConnectionHealth.Verified
-            is ServerProbeResult.Inconclusive -> if (result.reason !in setOf(
-                ServerProbeFailure.Timeout, ServerProbeFailure.Dns, ServerProbeFailure.Tls, ServerProbeFailure.Unknown,
-            )) return ShiftVpsConnectionHealth.Unknown
-        }
+    var result = checkActive(urls.first())
+    for (url in urls.drop(1)) {
+        if (result !is ServerProbeResult.Inconclusive || result.reason !in pathFailures) return result
+        result = checkActive(url)
     }
-    return ShiftVpsConnectionHealth.Unreachable
+    return result
 }
 
 internal fun orderServerRows(

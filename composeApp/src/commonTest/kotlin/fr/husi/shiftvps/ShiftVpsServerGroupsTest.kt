@@ -40,6 +40,16 @@ class ShiftVpsServerGroupsTest {
     private val node = ShiftVpsServerGroup("node-uuid-a", "Нидерланды", listOf(endpointA, endpointB))
 
     @Test
+    fun `a stalled single route can reconnect when a fresh tunnel succeeds`() = runTest {
+        val cluster = ServerCluster(-1, "Finland", listOf(1), directProfileIds = listOf(1))
+        val candidates = listOf(ServerCandidate(1, endpointA, "Direct"), ServerCandidate(2, endpointB, "Other country"))
+        assertEquals(1L, chooseRecoveryProfile(cluster, candidates, 1) {
+            assertEquals(1L, it.profileId)
+            ServerProbeResult.Success(130)
+        })
+    }
+
+    @Test
     fun `working direct route wins over a lower latency relay and untested direct stays first`() {
         val candidates = listOf(
             ServerCandidate(1, endpointA, "Direct", 200, checked = true),

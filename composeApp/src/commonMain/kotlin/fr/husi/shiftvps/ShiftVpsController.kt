@@ -67,15 +67,15 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.UUID
 import javax.net.ssl.SSLException
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     companion object {
         private const val FOREGROUND_REFRESH_GAP_MS = 30_000L
-        private const val HEALTH_INTERVAL_MS = 60_000L
+        private const val HEALTH_INTERVAL_MS = 30_000L
+        private const val RECHECK_INTERVAL_MS = 10_000L
+        private const val NETWORK_RESET_SETTLE_MS = 1_000L
         private const val NETWORK_SETTLE_MS = 4_000L
-        private val RECOVERY_COOLDOWN = 90.seconds
         private val activeController = java.util.concurrent.atomic.AtomicReference<ShiftVpsController?>()
 
         /** Serializes a desktop installer with account verification and a queued connect action. */
@@ -124,7 +124,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     private var summaryJob: Job? = null
     private var sessionGeneration = 0
     private var serverSelectionRevision = 0L
-    private var lastRecoverySwitch: TimeSource.Monotonic.ValueTimeMark? = null
+    private val recoveryBudget = RecoveryBudget()
     private var policy = ShiftVpsPolicy()
     private var account: ShiftVpsAccount? = null
     private var accountVerifiedAt = 0L
@@ -240,11 +240,16 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         val listenerKey = Any()
         try {
             DefaultNetworkListener.start(listenerKey) { networkChanges.trySend(Unit) }
+            networkChanges.trySend(Unit)
             while (currentCoroutineContext().isActive) {
-                if (withTimeoutOrNull(HEALTH_INTERVAL_MS) { networkChanges.receive() } != null) {
+                val interval = if (state.value.connectionHealth == ShiftVpsConnectionHealth.Unreachable) {
+                    RECHECK_INTERVAL_MS
+                } else HEALTH_INTERVAL_MS
+                if (withTimeoutOrNull(interval) { networkChanges.receive() } != null) {
                     delay(NETWORK_SETTLE_MS)
                     networkChanges.tryReceive()
                 }
+                firstResponseJob?.join()
                 val profileId = selectedProfileId ?: continue
                 val groupId = state.value.selectedId ?: continue
                 val generation = sessionGeneration
@@ -252,42 +257,67 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 fun current() = generation == sessionGeneration && revision == serverSelectionRevision &&
                     selectedProfileId == profileId && state.value.selectedId == groupId &&
                     state.value.signedIn && state.value.accessState == ShiftVpsAccessState.Active &&
-                    state.value.serviceState == ServiceState.Connected && !connectionPending
+                    state.value.serviceState == ServiceState.Connected && BackendState.status.value.state.connected &&
+                    !connectionPending && state.value.preparingServerId == null
                 if (!current() || connectionPreparation.isLocked || surveyJob?.isActive == true) continue
-                val candidates = candidates()
-                val cluster = serverClusters(candidates, groups).firstOrNull { it.id == groupId } ?: continue
-                if (profileId !in cluster.profileIds || DataStore.currentProfile.get() != profileId) continue
+                val snapshot = candidates()
+                val cluster = serverClusters(snapshot, groups).firstOrNull { it.id == groupId } ?: continue
+                if (profileId !in cluster.profileIds) continue
                 val latency = policy.latency
                 try {
-                    val health = assessActivePath(latency.testUrl) { url ->
+                    if (DataStore.currentProfile.get() != profileId) continue
+                    var failure = ServerProbeFailure.Unknown
+                    suspend fun checkPath() = assessActivePath(latency.testUrl) { url ->
                         if (!current()) ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
-                        else probeActiveServer(core, latency, url)
+                        else probeActiveServer(core, latency, url).also {
+                            if (it is ServerProbeResult.Inconclusive) failure = it.reason
+                        }
                     }
+                    fun received() = BackendState.status.value.speed?.rxTotal
+                    val before = received()
+                    val health = confirmActivePath(::checkPath, ::received)
                     if (!current()) continue
+                    if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
+                    if (health == ShiftVpsConnectionHealth.Unreachable &&
+                        state.value.connectionHealth == ShiftVpsConnectionHealth.Verified
+                    ) metric("app_error", errorCode = failure.metricCode)
                     state.update { it.copy(connectionHealth = health) }
-                    if (health != ShiftVpsConnectionHealth.Unreachable ||
-                        lastRecoverySwitch?.elapsedNow()?.let { it < RECOVERY_COOLDOWN } == true
-                    ) continue
-                    val alternatives = candidates.filter { it.profileId != profileId }
-                    val replacement = chooseConnectionProfile(cluster, alternatives, allowUnverified = false) { candidate ->
+                    if (health != ShiftVpsConnectionHealth.Unreachable || !recoveryBudget.canAttempt(revision)) continue
+                    val replacement = chooseRecoveryProfile(cluster, snapshot, profileId) { candidate ->
                         val profile = profiles.firstOrNull { it.id == candidate.profileId }
-                        if (!current() || profile == null || !isManagedProfileCompatible(profile)) {
+                        if (!current() || profile == null || candidate.endpointId != diagnosticServerId(profile) ||
+                            !isManagedProfileCompatible(profile)) {
                             ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
                         } else probeManagedProfile(core, profile, latency)
-                    } ?: continue
-                    if (!current() || !connectionPreparation.tryLock()) continue
+                    }
+                    if (!current() || surveyJob?.isActive == true || !connectionPreparation.tryLock()) continue
                     try {
                         val token = verifiedConnectionToken()
-                        if (!current() || DataStore.currentProfile.get() != profileId) continue
-                        val selected = profiles.firstOrNull { it.id == replacement } ?: continue
-                        if (selectedProfileId == selected.id || !isManagedProfileCompatible(selected)) continue
-                        if (reloadManagedRoute(groupId, selected, token, ::current)) lastRecoverySwitch = TimeSource.Monotonic.markNow()
+                        if (DataStore.currentProfile.get() != profileId || DataStore.selectedProxy.get() != profileId ||
+                            !current() || before != received() || snapshot != candidates() ||
+                            cluster !in serverClusters(snapshot, groups)) continue
+                        if (replacement == null) {
+                            // A physical network change can stall every standalone test. Keep the TUN up.
+                            if (!recoveryBudget.reserve(revision, reload = false)) continue
+                            core.resetNetwork()
+                            delay(NETWORK_RESET_SETTLE_MS)
+                            val afterReset = checkPath()
+                            if (current()) {
+                                if (afterReset == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
+                                state.update { it.copy(connectionHealth = afterReset) }
+                            }
+                        } else {
+                            val selected = profiles.firstOrNull { it.id == replacement } ?: continue
+                            if (!isManagedProfileCompatible(selected) || !recoveryBudget.reserve(revision, reload = true)) continue
+                            reloadManagedRoute(groupId, selected, token, ::current)
+                        }
                     } finally {
                         connectionPreparation.unlock()
                     }
                 } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    if (current() && error is ClientApiException && (error.status == 401 || error.code == "subscription_expired")) {
+                    if (error is CancellationException && !currentCoroutineContext().isActive) throw error
+                    if (current() && error is ClientApiException && (error.status == 401 ||
+                            error.code == "subscription_expired" || error.code == "device_deleted")) {
                         handleFailure(error)
                     }
                 }
@@ -534,6 +564,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 selectedProfileId != profile.id || DataStore.currentProfile.get() != profile.id
             ) return@launch
             state.update { it.copy(connectionHealth = health) }
+            if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
             if (attempt == null || firstResponseAttempt !== attempt) return@launch
             firstResponseAttempt = null
             if (health == ShiftVpsConnectionHealth.Verified) metric("connection_quality", profile,
@@ -615,13 +646,14 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         DataStore.selectedProxy.set(selected.id)
         DataStore.configurationStore.int("shiftvps.active_policy_version").set(policy.version)
         if (!current()) return false
+        prepareServiceMetrics(tokenOwner(token), policy.version)
+        if (!current()) return false
         clearFirstResponse()
         clearSpeedTest()
         selectedProfileId = selected.id
         connectionRequestId = Any()
         state.update { it.copy(selectedId = groupId, error = null, policyVersion = policy.version,
             connectionHealth = ShiftVpsConnectionHealth.Unknown) }
-        prepareServiceMetrics(tokenOwner(token), policy.version)
         repository.reloadServiceIfRunning()
         return true
     }
@@ -903,7 +935,12 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             profiles.toList().map { profile ->
                 launch {
                     gate.withPermit {
-                        val result = probeManagedProfile(core, profile, policy.latency)
+                        val result = if (state.value.serviceState.connected && profile.id == selectedProfileId &&
+                            DataStore.currentProfile.get() == profile.id
+                        ) {
+                            val policyLatency = policy.latency
+                            probeActivePath(policyLatency.testUrl) { url -> probeActiveServer(core, policyLatency, url) }
+                        } else probeManagedProfile(core, profile, policy.latency)
                         val latency = (result as? ServerProbeResult.Success)?.latencyMs
                         val failure = (result as? ServerProbeResult.Inconclusive)?.reason
                         if (failure != null) Logs.w("ShiftVPS server probe inconclusive: ${failure.name}")
