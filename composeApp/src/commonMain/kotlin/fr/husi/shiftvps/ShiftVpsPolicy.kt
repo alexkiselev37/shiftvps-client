@@ -16,6 +16,20 @@ internal const val SHIFT_VPS_MANAGED_GROUP = "ShiftVPS managed"
 private const val LEGACY_FAKE_IPV4_RANGE = "198.51.100.0/24"
 private const val MANAGED_FAKE_IPV4_RANGE = "198.18.0.0/15"
 internal val MANAGED_DIRECT_SUFFIXES = listOf("ru", "xn--p1ai")
+// Keep first-party assets on the same connection as the corresponding .ru page.
+private val managedServiceSuffixes = MANAGED_DIRECT_SUFFIXES + listOf(
+    "yastatic.net", "yandex.net", "avito.st", "detmir.st", "gismeteo.st", "kpcdn.net",
+)
+// Match individual origins on shared storage and international services, never their parent domains.
+private val managedResourceHosts = listOf(
+    "static.aviasales.com", "images.restream-media.net", "promoimages.hb.bizmrg.com",
+    "autoru-public.storage.yandexcloud.net", "img-dostavka.storage.yandexcloud.net",
+)
+private val yandexHosts = listOf("yandex.ru", "www.yandex.ru", "ya.ru")
+private val managedNamedHosts = yandexHosts + managedResourceHosts + listOf(
+    "mail.yandex.ru", "360.yandex.ru", "id.yandex.ru", "passport.yandex.ru", "disk.yandex.ru",
+    "yastatic.net", "maps.yastatic.net", "avatars.mds.yandex.net",
+)
 private val vkDirectSuffixes = listOf("vk.com", "vk.me", "userapi.com")
 private val fcmHosts = listOf("mtalk.google.com", "mtalk4.google.com") + (1..8).map { "alt$it-mtalk.google.com" }
 private val apnsNetworks = listOf("17.249.0.0/16", "17.252.0.0/16", "17.57.144.0/22", "17.188.128.0/18",
@@ -55,8 +69,10 @@ internal suspend fun applyManagedPolicy(policy: ShiftVpsPolicy) {
 fun enforceManagedRouting(options: JSONMap, platform: Platform = PlatformInfo.platform, managedProfile: Boolean = false): String? {
     val route = (options["route"] as? Map<String, Any?>)?.toMutableMap() ?: mutableMapOf()
     val rules = (route["rules"] as? List<Any?>).orEmpty().toMutableList()
-    val guard = linkedMapOf<String, Any?>("domain_suffix" to MANAGED_DIRECT_SUFFIXES, "action" to "route", "outbound" to MANAGED_DIRECT_TAG)
-    val legacyGuard = guard + ("domain_suffix" to listOf("ru"))
+    val directSuffixes = if (managedProfile) managedServiceSuffixes else MANAGED_DIRECT_SUFFIXES
+    val knownSuffixes = listOf(listOf("ru"), MANAGED_DIRECT_SUFFIXES, managedServiceSuffixes)
+    val guard = linkedMapOf<String, Any?>("domain_suffix" to directSuffixes, "action" to "route", "outbound" to MANAGED_DIRECT_TAG)
+    val suffixGuards = knownSuffixes.map { guard + ("domain_suffix" to it) }
     val sshGuard = linkedMapOf<String, Any?>("network" to listOf("tcp"), "port" to listOf(22), "action" to "route", "outbound" to MANAGED_DIRECT_TAG)
     val extraSuffixes = gamingDirectSuffixes + when (platform) {
         Platform.MacOs -> vkDirectSuffixes + "push.apple.com"
@@ -105,11 +121,12 @@ fun enforceManagedRouting(options: JSONMap, platform: Platform = PlatformInfo.pl
         riotSelectors.map { it + mapOf("action" to "route", "outbound" to tag) }
     }.orEmpty()
     val sniff = mapOf("action" to "sniff")
-    val namedDirect = listOf("yandex.ru", "www.yandex.ru", "ya.ru").map { name ->
+    val namedGuards = managedNamedHosts.map { name ->
         // Cached browser IPs must be resolved again on the underlying network, not dialed as fixed IPv6.
         linkedMapOf<String, Any?>("domain" to listOf(name), "action" to "route", "outbound" to MANAGED_DIRECT_TAG, "override_address" to name)
     }
-    rules.removeAll { it == sniff || it == guard || it == legacyGuard || it == sshGuard || it in namedDirect || it in extraRoutes || it in riotRoutes }
+    val namedDirect = if (managedProfile) namedGuards else namedGuards.take(yandexHosts.size)
+    rules.removeAll { it == sniff || it in suffixGuards || it == sshGuard || it in namedGuards || it in extraRoutes || it in riotRoutes }
     rules.add(0, sniff)
     val firstRoutingRule = rules.indexOfFirst { item ->
         val action = (item as? Map<*, *>)?.get("action")
@@ -146,14 +163,20 @@ fun enforceManagedRouting(options: JSONMap, platform: Platform = PlatformInfo.pl
     val dnsRules = (dns["rules"] as? List<Any?>).orEmpty().toMutableList()
     dnsRules.removeAll { item ->
         val rule = item as? Map<*, *>
-        rule != null && rule["domain_suffix"] in listOf(listOf("ru"), MANAGED_DIRECT_SUFFIXES) &&
+        rule != null && (rule["domain_suffix"] in knownSuffixes || rule["domain"] == managedResourceHosts) &&
             (rule["server"] == MANAGED_DNS_TAG || (rule["inbound"] == listOf("tun-in") && rule["query_type"] == listOf("A", "AAAA")))
     }
-    dnsRules.add(0, linkedMapOf("domain_suffix" to MANAGED_DIRECT_SUFFIXES, "action" to "route", "server" to MANAGED_DNS_TAG))
-    fakeTag?.let {
-        // FakeIP preserves the domain for dialing; the direct outbound performs the real system lookup.
-        dnsRules.add(0, linkedMapOf("inbound" to listOf("tun-in"), "domain_suffix" to MANAGED_DIRECT_SUFFIXES,
-            "query_type" to listOf("A", "AAAA"), "action" to "route", "server" to it, "disable_cache" to true))
+    val directDns = buildList<Map<String, Any?>> {
+        val selectors = buildList {
+            add(mapOf("domain_suffix" to directSuffixes))
+            if (managedProfile) add(mapOf("domain" to managedResourceHosts))
+        }
+        for (selector in selectors) {
+            // FakeIP preserves the domain for dialing; the direct outbound performs the real system lookup.
+            if (fakeTag != null) add(selector + mapOf("inbound" to listOf("tun-in"),
+                "query_type" to listOf("A", "AAAA"), "action" to "route", "server" to fakeTag, "disable_cache" to true))
+            add(selector + mapOf("action" to "route", "server" to MANAGED_DNS_TAG))
+        }
     }
     val riotDns = (dns["final"] as? String)?.takeIf { it.isNotBlank() }?.let { tag ->
         buildList {
@@ -165,7 +188,7 @@ fun enforceManagedRouting(options: JSONMap, platform: Platform = PlatformInfo.pl
         }
     }.orEmpty()
     dnsRules.removeAll { it in extraDns || it in riotDns }
-    dnsRules.addAll(if (fakeTag == null) 1 else 2, riotDns + extraDns)
+    dnsRules.addAll(0, directDns + riotDns + extraDns)
     dns["servers"] = dnsServers
     dns["rules"] = dnsRules
     dns["reverse_mapping"] = true

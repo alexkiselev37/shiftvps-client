@@ -1,6 +1,7 @@
 package fr.husi.shiftvps
 
 import fr.husi.ktx.JSONMap
+import fr.husi.platform.Platform
 import fr.husi.fmt.SingBoxOptions
 import fr.husi.ktx.asKxsMap
 import fr.husi.ktx.toJsonObjectKxs
@@ -80,6 +81,58 @@ class ShiftVpsManagedDnsTest {
         }
         return Selection(rule?.get("outbound") as? String ?: route["final"] as? String,
             rule?.get("override_address") as? String ?: ip,rule?.get("override_port") as? Int ?: port)
+    }
+
+    @Test
+    fun `managed Russian pages and their resources share a direct route and local resolution`() {
+        val hosts = listOf(
+            "mail.yandex.ru", "360.yandex.ru", "passport.yandex.ru", "id.yandex.ru",
+            "yastatic.net", "maps.yastatic.net", "avatars.mds.yandex.net",
+            "mobile-maps-common.s3.yandex.net", "cloud-api.yandex.net", "www.avito.st",
+            "img.detmir.st", "st-yc.gismeteo.st", "s01.stc.yc.kpcdn.net",
+            "static.aviasales.com", "images.restream-media.net", "promoimages.hb.bizmrg.com",
+            "autoru-public.storage.yandexcloud.net", "img-dostavka.storage.yandexcloud.net",
+        )
+        for (platform in listOf(Platform.Windows, Platform.Android, Platform.MacOs)) {
+            val options = base()
+            enforceManagedRouting(options, platform, managedProfile = true)
+            for (host in hosts) {
+                for (network in listOf("tcp", "udp")) {
+                    val result = route(options, host, "198.18.0.2", 443, network)
+                    assertEquals(MANAGED_DIRECT_TAG, result.outbound, "$platform $network $host")
+                    assertEquals(443, result.port)
+                }
+                for (type in listOf("A", "AAAA")) {
+                    assertEquals("existing-fake", dnsServer(options, host, type, "tun-in"))
+                    assertEquals(MANAGED_DNS_TAG, dnsServer(options, host, type, ""))
+                }
+                assertEquals(MANAGED_DNS_TAG, dnsServer(options, host, "HTTPS", "tun-in"))
+            }
+            for (host in listOf("mail.yandex.ru", "yastatic.net", "avatars.mds.yandex.net")) {
+                assertEquals(Selection(MANAGED_DIRECT_TAG, host, 8443), route(options, host, "2001:db8::1", 8443))
+            }
+            for (other in listOf("yastatic.net.example.org", "notyandex.net", "yandex.com",
+                "storage.yandexcloud.net", "other.storage.yandexcloud.net", "cdn.avito.st.example.org",
+                "aviasales.com", "other.restream-media.net", "other.hb.bizmrg.com",
+                "other.img-dostavka.storage.yandexcloud.net", "example.net", "www.gstatic.com")) {
+                assertEquals("proxy", route(options, other, "203.0.113.1").outbound)
+                assertEquals("proxy-dns", dnsServer(options, other, "AAAA", "tun-in"))
+            }
+        }
+    }
+
+    @Test
+    fun `resource exceptions stay scoped to the managed client`() {
+        val options = base()
+        enforceManagedRouting(options, managedProfile = false)
+        assertEquals("proxy", route(options, "yastatic.net", "203.0.113.1").outbound)
+        enforceManagedRouting(options, managedProfile = true)
+        assertEquals(MANAGED_DIRECT_TAG, route(options, "yastatic.net", "203.0.113.1").outbound)
+        enforceManagedRouting(options, managedProfile = false)
+        assertEquals("proxy", route(options, "yastatic.net", "203.0.113.1").outbound)
+        assertEquals("proxy-dns", dnsServer(options, "yastatic.net", "A", "tun-in"))
+        assertEquals("proxy", route(options, "static.aviasales.com", "203.0.113.1").outbound)
+        assertEquals("proxy-dns", dnsServer(options, "static.aviasales.com", "A", "tun-in"))
     }
 
     @Test
