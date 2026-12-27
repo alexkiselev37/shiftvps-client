@@ -8,6 +8,9 @@
     <string name="shiftvps_account_free">Бессрочный доступ</string>
     <string name="shiftvps_account_until">Доступ до</string>
     <string name="shiftvps_account_phone">Телефон</string>
+    <string name="shiftvps_mobile_usage">Мобильный трафик за месяц</string>
+    <string name="shiftvps_mobile_usage_empty">Нет замеров</string>
+    <string name="shiftvps_mobile_usage_hint">Оценка загрузки и отправки через ShiftVPS на этом устройстве за текущий месяц. У оператора цифры могут отличаться.</string>
     <string name="shiftvps_account_devices">Устройства</string>
     <string name="shiftvps_account_device_count">%1$d из %2$d</string>
     <string name="shiftvps_account_this_device">Это устройство</string>

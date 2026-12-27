@@ -52,19 +52,22 @@ internal fun serverClusters(candidates: List<ServerCandidate>, groups: List<Shif
     return clusters.values.toList()
 }
 
+/** Retest direct routes before relays. Within a tier, try new entries before old failures. */
+private fun orderedMembers(cluster: ServerCluster, candidates: List<ServerCandidate>): List<ServerCandidate> =
+    candidates.filter { it.profileId in cluster.profileIds }.sortedWith(
+        compareBy<ServerCandidate> { if (it.profileId in cluster.directProfileIds) 0 else 1 }
+            .thenBy { it.latencyMs?.takeIf { latency -> latency > 0 } ?: Int.MAX_VALUE }
+            .thenBy { it.checked },
+    )
+
 internal fun chooseProfile(
     cluster: ServerCluster,
     candidates: List<ServerCandidate>,
     pinnedProfileId: Long? = null,
 ): Long? {
     if (pinnedProfileId != null && pinnedProfileId in cluster.profileIds) return pinnedProfileId
-    val members = candidates.filter { it.profileId in cluster.profileIds }
-    for (tier in listOf(members.filter { it.profileId in cluster.directProfileIds },
-        members.filter { it.profileId !in cluster.directProfileIds })) {
-        tier.filter { it.latencyMs != null && it.latencyMs > 0 }.minByOrNull { it.latencyMs!! }?.let { return it.profileId }
-        tier.firstOrNull { !it.checked }?.let { return it.profileId }
-    }
-    return members.firstOrNull { it.profileId in cluster.directProfileIds }?.profileId ?: members.firstOrNull()?.profileId
+    val ordered = orderedMembers(cluster, candidates)
+    return (ordered.firstOrNull { (it.latencyMs ?: 0) > 0 || !it.checked } ?: ordered.firstOrNull())?.profileId
 }
 
 /** A fresh successful HTTP request on a direct route prevents any relay attempt. */
@@ -74,10 +77,7 @@ internal suspend fun chooseConnectionProfile(
     allowUnverified: Boolean = true,
     probe: suspend (ServerCandidate) -> ServerProbeResult,
 ): Long? {
-    val ordered = candidates.filter { it.profileId in cluster.profileIds }.sortedWith(
-        compareBy<ServerCandidate> { if (it.profileId in cluster.directProfileIds) 0 else 1 }
-            .thenBy { it.latencyMs?.takeIf { latency -> latency > 0 } ?: Int.MAX_VALUE },
-    )
+    val ordered = orderedMembers(cluster, candidates)
     if (allowUnverified && ordered.size == 1) return ordered.single().profileId
     for (candidate in ordered) {
         if (probe(candidate) is ServerProbeResult.Success) return candidate.profileId

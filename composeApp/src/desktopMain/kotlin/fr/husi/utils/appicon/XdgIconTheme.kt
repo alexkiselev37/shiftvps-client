@@ -136,8 +136,10 @@ internal object XdgIconTheme {
         val paths = DesktopPaths.resolve(Platform.Linux, env, userHomeProperty)
         val roots = ArrayList<File>()
         roots.add(paths.userHomeDir.resolve(".icons").resolve(theme))
-        val dataDirs = env["XDG_DATA_DIRS"]?.blankAsNull() ?: DEFAULT_XDG_DATA_DIRS
-        for (part in dataDirs.split(':')) {
+        // Preserve drive letters when resolving a local icon tree on Windows.
+        val dataDirs = env["XDG_DATA_DIRS"]?.blankAsNull()?.split(File.pathSeparatorChar)
+            ?: DEFAULT_XDG_DATA_DIRS.split(':')
+        for (part in dataDirs) {
             val directory = part.blankAsNull()?.let(::File) ?: continue
             roots.add(directory.resolve("icons").resolve(theme))
         }

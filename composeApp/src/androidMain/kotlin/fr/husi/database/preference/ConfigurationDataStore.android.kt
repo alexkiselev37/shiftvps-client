@@ -38,7 +38,7 @@ private object MultiProcessPreferenceDataStoreHolder {
     }
 }
 
-private object MultiProcessPreferencesSerializer : Serializer<Preferences> {
+internal object MultiProcessPreferencesSerializer : Serializer<Preferences> {
     override val defaultValue: Preferences
         get() = PreferencesSerializer.defaultValue
 

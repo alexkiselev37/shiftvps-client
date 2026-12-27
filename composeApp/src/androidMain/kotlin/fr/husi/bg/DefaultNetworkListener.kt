@@ -25,6 +25,20 @@ actual object DefaultNetworkListener {
         }
     }
 
+    actual suspend fun watchConnectivity(key: Any, listener: (Boolean) -> Unit) {
+        if (runCatching { resolveAndroidRepository().connectivity.activeNetwork == null }.getOrDefault(false)) {
+            listener(false)
+        }
+        var previous: Network? = null
+        AndroidDefaultNetworkListener.start(key) { network ->
+            // Capabilities can change many times without a change of network.
+            if (previous != network) {
+                previous = network
+                listener(network != null)
+            }
+        }
+    }
+
     actual suspend fun stop(key: Any) {
         AndroidDefaultNetworkListener.stop(key)
     }

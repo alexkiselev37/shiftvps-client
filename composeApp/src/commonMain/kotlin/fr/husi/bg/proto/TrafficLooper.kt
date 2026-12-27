@@ -25,6 +25,7 @@ class TrafficLooper(
     private val metadata: ConfigMetadata,
     private val scope: CoroutineScope,
     private val onSpeedUpdate: (suspend (SpeedStats) -> Unit)? = null,
+    private val onProxiedTraffic: ((bytes: Long, intervalMs: Int) -> Unit)? = null,
 ) {
 
     /** Lifetime totals of one profile, seeded from what the database already holds. */
@@ -61,6 +62,9 @@ class TrafficLooper(
         val profileTrafficStatistics = profileTrafficStatisticsPref.flow()
             .stateIn(this, SharingStarted.Eagerly, profileTrafficStatisticsPref.get())
         val persistEveryMs = 10_000L
+        // A disabled speed indicator must not disable local tunnel metering.
+        fun sampleInterval(configured: Int) =
+            if (configured <= 0 && onProxiedTraffic != null) 1000 else configured
 
         launch {
             coreClient.subscribeGroups().collect { groups ->
@@ -71,10 +75,12 @@ class TrafficLooper(
         }
 
         launch {
-            speedInterval.collectLatest { intervalMs ->
+            speedInterval.collectLatest { configured ->
+                val intervalMs = sampleInterval(configured)
                 if (intervalMs <= 0) return@collectLatest
                 coreClient.subscribeConnections(intervalMs.milliseconds).collect { events ->
-                    aggregator.onEvents(events)
+                    val bytes = aggregator.onEvents(events)
+                    if (bytes > 0) onProxiedTraffic?.invoke(bytes, intervalMs)
                 }
             }
         }
@@ -82,7 +88,7 @@ class TrafficLooper(
         var lastPersist = System.currentTimeMillis()
         var lastDrain = System.currentTimeMillis()
         while (isActive) {
-            val intervalMs = speedInterval.value.toLong().coerceAtLeast(0L)
+            val intervalMs = sampleInterval(speedInterval.value).toLong()
             if (intervalMs <= 0L) {
                 delay(200.milliseconds)
                 continue
@@ -94,7 +100,7 @@ class TrafficLooper(
             lastDrain = now
             val speedStats = drain(elapsedMs)
 
-            if (DataStore.serviceState == ServiceState.Connected) {
+            if (speedInterval.value > 0 && DataStore.serviceState == ServiceState.Connected) {
                 BackendState.updateSpeed(speedStats)
                 onSpeedUpdate?.invoke(speedStats)
             }

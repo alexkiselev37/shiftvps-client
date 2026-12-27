@@ -18,6 +18,47 @@ class OutboundTrafficAggregatorTest {
     )
 
     @Test
+    fun mobileSamplesExcludeDirectTrafficAndReplayButIncludeTheLastPartialIntervalOnce() {
+        val aggregator = OutboundTrafficAggregator(proxyGraph)
+        assertEquals(0L, aggregator.onEvents(newConnection(
+            uplink = 800, downlink = 900, chain = listOf(TAG_DIRECT),
+            outboundType = SingBoxOptions.TYPE_DIRECT, id = "direct",
+        )))
+        assertEquals(30L, aggregator.onEvents(newConnection(uplink = 10, downlink = 20)))
+        assertEquals(0L, aggregator.onEvents(newConnection(uplink = 10, downlink = 20, reset = true)))
+        val update = connectionEvents {
+            events += connectionEvent {
+                type = ConnectionEventType.CONNECTION_EVENT_UPDATE
+                id = "c1"
+                uplinkDelta = 2
+                downlinkDelta = 3
+            }
+        }
+        val close = connectionEvents {
+            events += connectionEvent {
+                type = ConnectionEventType.CONNECTION_EVENT_CLOSED
+                id = "c1"
+                connection = connection {
+                    uplinkTotal = 15
+                    downlinkTotal = 30
+                }
+            }
+        }
+        assertEquals(5L, aggregator.onEvents(update))
+        assertEquals(10L, aggregator.onEvents(close))
+        assertEquals(0L, aggregator.onEvents(close))
+        assertEquals(0L, aggregator.onEvents(newConnection(uplink = 15, downlink = 30, reset = true)))
+    }
+
+    @Test
+    fun mobileSamplesCountTheWholeChainOnce() {
+        val aggregator = OutboundTrafficAggregator(selectorGraph())
+        val batch = newConnection(7, 2, chain = listOf("member-entry", "selector"))
+        assertEquals(9L, aggregator.onEvents(batch))
+        assertEquals(0L, aggregator.onEvents(batch))
+    }
+
+    @Test
     fun `new seeds totals and update adds deltas`() {
         val aggregator = OutboundTrafficAggregator(proxyGraph)
         aggregator.onEvents(newConnection(uplink = 100, downlink = 200))
@@ -251,7 +292,7 @@ class OutboundTrafficAggregatorTest {
             type = ConnectionEventType.CONNECTION_EVENT_NEW
             this.id = id
             connection = connection {
-                outbound = chain.last()
+                outbound = chain.first()
                 this.outboundType = outboundType
                 chainList += chain
                 uplinkTotal = uplink

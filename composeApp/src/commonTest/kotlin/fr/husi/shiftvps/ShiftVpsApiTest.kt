@@ -146,8 +146,27 @@ class ShiftVpsApiTest {
     }
 
     @Test
+    fun badFeedUsesBackupButAccessAndRateLimitsNeverDo() = runTest {
+        for (primary in listOf(ClientResponse(200, " <html>"), ClientResponse(204, ""),
+            ClientResponse(401, ""), ClientResponse(403, ""), ClientResponse(429, ""))) {
+            var calls = 0
+            val api = ShiftVpsApi(object : ClientTransport {
+                override suspend fun request(method: String, url: String, token: String?, body: String?): ClientResponse =
+                    if (++calls == 1) primary else ClientResponse(200, "feed")
+            })
+            if (primary.status < 300) {
+                assertEquals("feed", api.feed("fixture-token"))
+                assertEquals(2, calls)
+            } else {
+                assertEquals(primary.status, assertFailsWith<ClientApiException> { api.feed("fixture-token") }.status)
+                assertEquals(1, calls)
+            }
+        }
+    }
+
+    @Test
     fun `gateway errors fail over reads while token exchanges still send exactly once`() = runTest {
-        for (status in listOf(502, 503, 504)) {
+        for (status in listOf(408, 500, 502, 503, 504)) {
             val hosts = mutableListOf<String>()
             val transport = object : ClientTransport {
                 override suspend fun request(method: String, url: String, token: String?, body: String?): ClientResponse {

@@ -11,6 +11,46 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 
 class ShiftVpsRecoveryTest {
+    @Test
+    fun staleRouteCannotConsumeBudgetOrLeaveTheWrongSelection() = runTest {
+        var selected = 1L
+        var attempts = 0
+        var reloads = 0
+        var valid = true
+        val changed = commitRouteChange(
+            persist = { selected = 2L; valid = false },
+            rollback = { selected = 1L },
+            current = { valid },
+            reserve = { attempts++; true },
+        ) { reloads++ }
+        assertFalse(changed)
+        assertEquals(1L, selected)
+        assertEquals(0, attempts)
+        assertEquals(0, reloads)
+    }
+
+    @Test
+    fun cancelledProfileWriteRestoresSelection() = runTest {
+        var selected = 1L
+        assertFailsWith<CancellationException> {
+            commitRouteChange(
+                persist = { selected = 2L; throw CancellationException() },
+                rollback = { selected = 1L },
+                current = { true },
+                reserve = { true },
+            ) { error("must not reload") }
+        }
+        assertEquals(1L, selected)
+    }
+
+    @Test
+    fun addressChangesAreIndependentOfDisplayNamesAndRowReuse() {
+        val old = mapOf(1L to "A")
+        assertTrue(endpointChanged(1L, old, listOf(ServerCandidate(1, "B", "FI"))))
+        assertTrue(endpointChanged(1L, old, emptyList()))
+        assertFalse(endpointChanged(1L, old, listOf(ServerCandidate(1, "A", "Finland"))))
+    }
+
     private val stalled = ShiftVpsConnectionHealth.Unreachable
     private val ok = ShiftVpsConnectionHealth.Verified
     private val unknown = ShiftVpsConnectionHealth.Unknown

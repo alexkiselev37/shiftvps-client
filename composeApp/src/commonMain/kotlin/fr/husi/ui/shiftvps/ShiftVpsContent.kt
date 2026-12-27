@@ -518,7 +518,7 @@ private fun ServerContent(
 private fun ConnectionCard(state: ShiftVpsUiState, installing: Boolean, onToggleConnection: () -> Unit) {
     val status = if (state.preparingServerId != null) ServiceState.Connecting else state.serviceState
     val connected = status == ServiceState.Connected
-    val health = if (connected) state.connectionHealth else ShiftVpsConnectionHealth.Unknown
+    val health = if (connected && !state.networkUnavailable) state.connectionHealth else ShiftVpsConnectionHealth.Unknown
     val busy = status == ServiceState.Connecting || state.serviceState == ServiceState.Stopping
     val selectedServer = state.servers.firstOrNull { it.id == (state.preparingServerId ?: state.selectedId) }
     Surface(color = ShiftVpsPalette.Card, shape = CardShape,
@@ -537,7 +537,7 @@ private fun ConnectionCard(state: ShiftVpsUiState, installing: Boolean, onToggle
                             Spacer(Modifier.width(7.dp))
                         }
                         Text(stringResource(when (status) {
-                            ServiceState.Connected -> when (health) {
+                            ServiceState.Connected -> if (state.networkUnavailable) Res.string.shiftvps_waiting_network else when (health) {
                                 ShiftVpsConnectionHealth.Verified -> Res.string.shiftvps_connected
                                 ShiftVpsConnectionHealth.Checking -> Res.string.shiftvps_connection_verifying
                                 ShiftVpsConnectionHealth.Unreachable -> Res.string.shiftvps_connection_unreachable

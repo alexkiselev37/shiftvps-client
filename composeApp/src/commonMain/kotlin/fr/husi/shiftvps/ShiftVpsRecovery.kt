@@ -1,6 +1,10 @@
 package fr.husi.shiftvps
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -54,4 +58,29 @@ internal suspend fun confirmActivePath(
     return if (second == ShiftVpsConnectionHealth.Unreachable && progressed()) {
         ShiftVpsConnectionHealth.Unknown
     } else second
+}
+
+/** Database IDs may be retained when a feed replaces the endpoint under a familiar name. */
+internal fun endpointChanged(id: Long, previous: Map<Long, String>, next: List<ServerCandidate>): Boolean =
+    next.none { it.profileId == id && it.endpointId == previous[id] }
+
+/** Called under the session write lock. Do not spend a recovery attempt on stale measurements. */
+internal suspend fun commitRouteChange(
+    persist: suspend () -> Unit,
+    rollback: suspend () -> Unit,
+    current: () -> Boolean,
+    reserve: () -> Boolean,
+    reload: () -> Unit,
+): Boolean {
+    var committed = false
+    try {
+        persist()
+        currentCoroutineContext().ensureActive()
+        if (!current() || !reserve()) return false
+        reload()
+        committed = true
+        return true
+    } finally {
+        if (!committed) withContext(NonCancellable) { rollback() }
+    }
 }

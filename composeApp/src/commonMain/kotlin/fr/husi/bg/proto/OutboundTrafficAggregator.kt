@@ -73,7 +73,8 @@ class OutboundTrafficAggregator(private val graph: Map<String, TrafficNode> = em
         selectedByGroup[groupTag] = selected
     }
 
-    fun onEvents(events: ConnectionEvents) {
+    /** Proxied bytes in this batch, before the next speed refresh can mix networks. */
+    fun onEvents(events: ConnectionEvents): Long {
         if (events.reset) {
             val liveIds = events.eventsList.mapTo(HashSet()) { it.id }
             attributionById.clear()
@@ -82,42 +83,48 @@ class OutboundTrafficAggregator(private val graph: Map<String, TrafficNode> = em
             // Do not clear the counters — those may already have been drained into
             // profile totals and persisted.
         }
-        for (event in events.eventsList) {
-            onEvent(event)
-        }
+        val proxied = events.eventsList.sumOf { onEvent(it) }
+        // A reconnect snapshot includes historical, closed connections. It updates
+        // the watermarks but says nothing about which network carried those bytes.
+        return if (events.reset) 0L else proxied
     }
 
-    fun onEvent(event: ConnectionEvent) {
+    private fun onEvent(event: ConnectionEvent): Long {
         when (event.type) {
             ConnectionEventType.CONNECTION_EVENT_NEW -> {
-                val connection = event.connection ?: return
-                val attribution = connection.attribution() ?: return
+                val connection = event.connection ?: return 0L
+                val attribution = connection.attribution() ?: return 0L
                 attributionById[event.id] = attribution
                 val watermark = idTotals[event.id] ?: (0L to 0L)
                 val upload = (connection.uplinkTotal - watermark.first).coerceAtLeast(0L)
                 val download = (connection.downlinkTotal - watermark.second).coerceAtLeast(0L)
                 idTotals[event.id] = connection.uplinkTotal to connection.downlinkTotal
-                if (upload == 0L && download == 0L) return
-                credit(attribution, upload, download)
+                if (upload == 0L && download == 0L) return 0L
+                return credit(attribution, upload, download)
             }
 
             ConnectionEventType.CONNECTION_EVENT_UPDATE -> {
-                attributionById[event.id]?.let {
-                    credit(it, event.uplinkDelta, event.downlinkDelta)
-                }
                 idTotals.compute(event.id) { _, previous ->
                     val (upload, download) = previous ?: (0L to 0L)
                     (upload + event.uplinkDelta) to (download + event.downlinkDelta)
                 }
+                val attribution = attributionById[event.id] ?: return 0L
+                return credit(attribution, event.uplinkDelta, event.downlinkDelta)
             }
 
             ConnectionEventType.CONNECTION_EVENT_CLOSED -> {
-                attributionById.remove(event.id)
-                idTotals.remove(event.id)
+                val attribution = attributionById.remove(event.id)
+                val previous = idTotals.remove(event.id) ?: return 0L
+                val totals = event.connection ?: return 0L
+                if (attribution == null || attribution.direct) return 0L
+                // Short connections can finish before the first periodic update.
+                return (totals.uplinkTotal - previous.first).coerceAtLeast(0L) +
+                    (totals.downlinkTotal - previous.second).coerceAtLeast(0L)
             }
 
             ConnectionEventType.UNRECOGNIZED -> {}
         }
+        return 0L
     }
 
     fun drain(): TrafficSnapshot = TrafficSnapshot(
@@ -126,12 +133,13 @@ class OutboundTrafficAggregator(private val graph: Map<String, TrafficNode> = em
         direct = directCounter.drain(),
     )
 
-    private fun credit(attribution: Attribution, upload: Long, download: Long) {
+    private fun credit(attribution: Attribution, upload: Long, download: Long): Long {
         val counter = if (attribution.direct) directCounter else proxiedCounter
         counter.add(upload, download)
         for (id in attribution.profileIDs) {
             profileCounters.computeIfAbsent(id) { Counter() }.add(upload, download)
         }
+        return if (attribution.direct) 0L else upload + download
     }
 
     private fun Connection.attribution(): Attribution? {

@@ -349,17 +349,26 @@ internal class ShiftVpsApi(private val transport: ClientTransport = HttpsClientT
         val canFailOver = method == "GET" || path == "/authorize"
         suspend fun send(host: String) = transport.request(method, "$host/api/client/v1$path", token, body)
 
+        fun unavailable(response: ClientResponse): Boolean {
+            if (response.status in RETRYABLE_HTTP_STATUS) return true
+            if (method != "GET") return false
+            if (response.status == 408 || response.status == 500) return true
+            // Some gateways replace a feed with an HTML error page and HTTP 200.
+            return (path == "/feed" || path == "/manifest") && response.status in 200..299 &&
+                (response.body.isBlank() || response.body.trimStart().startsWith('<'))
+        }
+
         val primary = try {
             send(firstOrigin)
         } catch (error: Exception) {
             if (error is CancellationException || !canFailOver) throw error
             null
         }
-        val response = if (canFailOver && (primary == null || primary.status in RETRYABLE_HTTP_STATUS)) {
+        val response = if (canFailOver && (primary == null || unavailable(primary))) {
             val fallback = if (firstOrigin == "https://shiftvps.ru") "https://web-backup.shiftvps.ru" else "https://shiftvps.ru"
             try {
                 val retry = send(fallback)
-                if (retry.status in RETRYABLE_HTTP_STATUS) primary ?: retry
+                if (unavailable(retry)) primary ?: retry
                 else retry.also { origin = fallback }
             } catch (error: Exception) {
                 if (error is CancellationException || primary == null) throw error
@@ -372,6 +381,7 @@ internal class ShiftVpsApi(private val transport: ClientTransport = HttpsClientT
             }.getOrNull()?.get("error")?.jsonPrimitive?.contentOrNull
             throw ClientApiException(returnedCode?.takeIf { it in API_ERRORS } ?: "service_unavailable", response.status)
         }
+        if (unavailable(response)) throw ClientApiException("service_unavailable", 502)
         return response.body
     }
 

@@ -8,6 +8,9 @@
     <string name="shiftvps_account_free">Lifetime access</string>
     <string name="shiftvps_account_until">Access until</string>
     <string name="shiftvps_account_phone">Phone</string>
+    <string name="shiftvps_mobile_usage">Mobile data this month</string>
+    <string name="shiftvps_mobile_usage_empty">No readings</string>
+    <string name="shiftvps_mobile_usage_hint">Estimated uploads and downloads through ShiftVPS on this device for the current month. Your carrier may report a different amount.</string>
     <string name="shiftvps_account_devices">Devices</string>
     <string name="shiftvps_account_device_count">%1$d of %2$d</string>
     <string name="shiftvps_account_this_device">This device</string>

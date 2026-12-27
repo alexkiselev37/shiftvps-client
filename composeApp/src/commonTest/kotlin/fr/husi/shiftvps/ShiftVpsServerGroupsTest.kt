@@ -13,6 +13,18 @@ import kotlin.test.assertFailsWith
 
 class ShiftVpsServerGroupsTest {
     @Test
+    fun newDirectRoutePrecedesAnOldTimeoutForSelectionAndConnection() = runTest {
+        val group = ServerCluster(7, "DE", listOf(1, 2, 3), directProfileIds = listOf(1, 2))
+        val rows = listOf(
+            ServerCandidate(1, "old", "DE", checked = true),
+            ServerCandidate(2, "new", "DE"),
+            ServerCandidate(3, "relay", "DE", latencyMs = 20, checked = true),
+        )
+        assertEquals(2L, chooseProfile(group, rows))
+        assertEquals(2L, chooseConnectionProfile(group, rows) { ServerProbeResult.Success(10) })
+    }
+
+    @Test
     fun `notification and tile connections follow the service profile without adopting foreign profiles`() {
         val managed = setOf(10L, 20L)
         assertEquals(20L, managedServiceProfileId(ServiceState.Connecting, 20L, 10L, managed))

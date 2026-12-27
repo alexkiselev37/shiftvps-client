@@ -29,7 +29,10 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.security.MessageDigest
 
-private const val UPDATE_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000
+private const val CHECKED_AT = "checked_at"
+private const val ATTEMPTED_AT = "attempted_at"
+private const val HIGHEST_VERSION = "highest_version"
+private const val SIGNED_OFFER = "signed_offer"
 
 /** Retained by the Android screen's ViewModel. Uses only the ordinary OS package installer. */
 class ShiftVpsAndroidUpdater(context: Context) {
@@ -58,7 +61,7 @@ class ShiftVpsAndroidUpdater(context: Context) {
             }
             while (true) {
                 checkIfDue()
-                delay(UPDATE_CHECK_INTERVAL_MS)
+                delay(ANDROID_UPDATE_CHECK_INTERVAL_MS)
             }
         }
     }
@@ -67,12 +70,11 @@ class ShiftVpsAndroidUpdater(context: Context) {
 
     fun onResume() {
         foreground = true
-        checkIfDue()
         val pendingPermission = state.value.phase == ShiftVpsUpdatePhase.NeedsPermission && canInstallPackages()
         val readyDownload = state.value.phase == ShiftVpsUpdatePhase.Available && state.value.progressPercent == 100
         if (installRequested && (pendingPermission || readyDownload)) {
             install()
-        }
+        } else checkIfDue()
     }
 
     fun onPause() {
@@ -147,9 +149,29 @@ class ShiftVpsAndroidUpdater(context: Context) {
             message = "Не удалось обновить приложение. Попробуйте ещё раз.")
     }
 
-    private fun checkIfDue() {
-        val elapsed = System.currentTimeMillis() - preferences.getLong("checked_at", 0)
-        if (elapsed !in 0 until UPDATE_CHECK_INTERVAL_MS) check()
+    private fun checkIfDue() = runExclusive {
+        if (!canCheckApplicationUpdate(state.value)) return@runExclusive
+        val highestSeen = preferences.getLong(HIGHEST_VERSION, 0)
+        val missingOffer = if (availableUpdate == null && highestSeen > 0) {
+            val installed = runCatching { installedIdentity().versionCode }.getOrNull()
+            if (installed != null && highestSeen > installed) {
+                val restored = restoreAndroidUpdateOffer(
+                    preferences.getString(SIGNED_OFFER, null), BuildConfig.UPDATE_RSA_PUBLIC_KEY,
+                    installed, highestSeen, Build.SUPPORTED_ABIS.orEmpty().toList(),
+                )
+                if (restored != null) publishOffer(restored)
+                restored == null
+            } else false
+        } else false
+        if (androidUpdateCheckDue(System.currentTimeMillis(), preferences.getLong(CHECKED_AT, 0),
+                preferences.getLong(ATTEMPTED_AT, 0), missingOffer)) checkUpdate()
+    }
+
+    private fun publishOffer(update: VerifiedAndroidUpdate?) {
+        availableUpdate = update
+        mutableState.value = update?.let {
+            ShiftVpsUpdateState(ShiftVpsUpdatePhase.Available, it.version)
+        } ?: ShiftVpsUpdateState(checkPhase = ShiftVpsUpdateCheckPhase.UpToDate)
     }
 
     private suspend fun checkUpdate() {
@@ -163,22 +185,23 @@ class ShiftVpsAndroidUpdater(context: Context) {
         try {
             val verifier = SignedAndroidUpdateVerifier(BuildConfig.UPDATE_RSA_PUBLIC_KEY)
             val installed = installedIdentity()
-            val highestSeen = preferences.getLong("highest_version", installed.versionCode)
+            val highestSeen = preferences.getLong(HIGHEST_VERSION, installed.versionCode)
+            preferences.edit().putLong(ATTEMPTED_AT, System.currentTimeMillis()).apply()
             val urls = listOf(BuildConfig.UPDATE_ANDROID_MANIFEST_URL,
                 "https://shiftvps.ru/downloads/updates/android.json",
                 "https://web-backup.shiftvps.ru/downloads/updates/android.json").distinct()
             var lastFailure: Exception? = null
             for (url in urls) {
                 try {
-                    val update = verifier.verify(http.manifest(url), installed.versionCode,
+                    val envelope = http.manifest(url)
+                    val update = verifier.verify(envelope, installed.versionCode,
                         Build.SUPPORTED_ABIS.orEmpty().toList(), highestSeen)
-                    val edit = preferences.edit().putLong("checked_at", System.currentTimeMillis())
-                    if (update != null) edit.putLong("highest_version", update.versionCode.toLong())
+                    val edit = preferences.edit().putLong(CHECKED_AT, System.currentTimeMillis()).remove(ATTEMPTED_AT)
+                    if (update != null) {
+                        edit.putLong(HIGHEST_VERSION, update.versionCode.toLong()).putString(SIGNED_OFFER, envelope)
+                    } else edit.remove(SIGNED_OFFER)
                     require(edit.commit())
-                    availableUpdate = update
-                    mutableState.value = update?.let {
-                        ShiftVpsUpdateState(ShiftVpsUpdatePhase.Available, it.version)
-                    } ?: ShiftVpsUpdateState(checkPhase = ShiftVpsUpdateCheckPhase.UpToDate)
+                    publishOffer(update)
                     return
                 } catch (e: CancellationException) {
                     throw e

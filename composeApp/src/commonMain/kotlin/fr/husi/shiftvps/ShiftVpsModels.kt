@@ -38,6 +38,7 @@ data class ShiftVpsUiState(
     val connectionHealth: ShiftVpsConnectionHealth = ShiftVpsConnectionHealth.Unknown,
     val error: String? = null,
     val serverRefreshFailed: Boolean = false,
+    val networkUnavailable: Boolean = false,
     val policyVersion: Int = 1,
     val lastUpdatedMillis: Long? = null,
     val summary: ShiftVpsAccountSummary? = null,

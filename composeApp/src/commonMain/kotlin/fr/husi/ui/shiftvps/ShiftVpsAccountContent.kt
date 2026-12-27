@@ -35,8 +35,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import fr.husi.BuildConfig
 import fr.husi.compose.setPlainText
+import fr.husi.ktx.formatBytes
 import fr.husi.resources.*
 import fr.husi.shiftvps.ShiftVpsAccountSummary
 import fr.husi.shiftvps.ShiftVpsAccountDetails
@@ -46,6 +48,7 @@ import fr.husi.shiftvps.ShiftVpsUpdateCheckPhase
 import fr.husi.shiftvps.ShiftVpsUpdatePhase
 import fr.husi.shiftvps.ShiftVpsUpdateState
 import fr.husi.shiftvps.canCheckApplicationUpdate
+import fr.husi.shiftvps.mobileTunnelUsage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
@@ -79,6 +82,7 @@ internal fun ShiftVpsAccountContent(
         ShiftVpsAccountDetailsContent(state, section, { onSection(ShiftVpsAccountSection.Overview) }, actions, modifier)
         return
     }
+    val mobileUsage = if (invitations) null else remember { mobileTunnelUsage() }
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         item {
             Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -126,6 +130,24 @@ internal fun ShiftVpsAccountContent(
             item {
                 if (account?.isFree != true) {
                     BrandButton(stringResource(Res.string.shiftvps_account_renew), { onSection(ShiftVpsAccountSection.Subscription) })
+                }
+            }
+            if (mobileUsage != null) {
+                item {
+                    val bytes by mobileUsage.collectAsStateWithLifecycle(initialValue = null)
+                    AccountPanel {
+                        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(stringResource(Res.string.shiftvps_mobile_usage), style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.weight(1f))
+                                Text(bytes?.formatBytes() ?: stringResource(Res.string.shiftvps_mobile_usage_empty),
+                                    style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
+                            }
+                            Text(stringResource(Res.string.shiftvps_mobile_usage_hint),
+                                style = MaterialTheme.typography.bodySmall, color = ShiftVpsPalette.Muted)
+                        }
+                    }
                 }
             }
             item { ApplicationUpdateControls(updateState, onCheckAppUpdate, onUpdate) }
