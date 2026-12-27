@@ -12,6 +12,15 @@ import kotlin.time.TestTimeSource
 
 class ShiftVpsRecoveryTest {
     @Test
+    fun inconclusiveFirstResponseDoesNotShowAnOutageDuringRealTraffic() {
+        assertEquals(unknown, firstResponseHealth(stalled, 500L, 600L))
+        assertEquals(stalled, firstResponseHealth(stalled, 500L, 500L))
+        assertEquals(stalled, firstResponseHealth(stalled, 500L, 0L))
+        assertEquals(stalled, firstResponseHealth(stalled, null, 600L))
+        assertEquals(ok, firstResponseHealth(ok, 500L, 600L))
+    }
+
+    @Test
     fun staleRouteCannotConsumeBudgetOrLeaveTheWrongSelection() = runTest {
         var selected = 1L
         var attempts = 0

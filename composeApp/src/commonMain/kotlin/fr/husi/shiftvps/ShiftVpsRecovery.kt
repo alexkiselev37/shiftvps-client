@@ -43,6 +43,12 @@ internal class RecoveryBudget(private val clock: TimeSource = TimeSource.Monoton
     }
 }
 
+/** An HTTP check can fail while users are already receiving data through the tunnel. */
+internal fun firstResponseHealth(
+    result: ShiftVpsConnectionHealth, before: Long?, after: Long?,
+): ShiftVpsConnectionHealth = if (result == ShiftVpsConnectionHealth.Unreachable &&
+    before != null && after != null && after > before) ShiftVpsConnectionHealth.Unknown else result
+
 /** Do not interrupt a download just because the two independent test sites timed out. */
 internal suspend fun confirmActivePath(
     check: suspend () -> ShiftVpsConnectionHealth,

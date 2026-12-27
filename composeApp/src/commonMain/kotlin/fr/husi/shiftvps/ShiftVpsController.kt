@@ -292,8 +292,11 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 failures = 0
                 delay(NETWORK_SETTLE_MS)
             }
+            val initialCheck = last == null
             last = link
             firstResponseJob?.join()
+            // The first successful HTTP check already covers this startup interval.
+            if (initialCheck && state.value.connectionHealth == ShiftVpsConnectionHealth.Verified) continue
             val profileId = selectedProfileId ?: continue
             val groupId = state.value.selectedId ?: continue
             val generation = sessionGeneration
@@ -602,11 +605,13 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             }
             val latency = policy.latency
             var failure = ServerProbeFailure.Unknown
-            val health = assessActivePath(latency.testUrl) { url ->
+            val before = BackendState.status.value.speed?.rxTotal
+            val resultHealth = assessActivePath(latency.testUrl) { url ->
                 val result = probeActiveServer(core, latency, url)
                 if (result is ServerProbeResult.Inconclusive) failure = result.reason
                 result
             }
+            val health = firstResponseHealth(resultHealth, before, BackendState.status.value.speed?.rxTotal)
             if (link != network.value && link.available != null) return@launch
             if (revision != serverSelectionRevision || generation != sessionGeneration ||
                 !state.value.serviceState.connected ||
