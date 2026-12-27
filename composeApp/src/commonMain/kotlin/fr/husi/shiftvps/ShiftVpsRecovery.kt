@@ -113,8 +113,8 @@ internal data class RouteRefresh(val profile: Long, val group: Long?, val genera
 internal fun ServerCluster.matchesCheckedRoute(
     id: Long, checked: List<ServerCandidate>, current: List<ServerCandidate>, groups: List<ShiftVpsServerGroup>,
 ): Boolean {
-    val candidate = checked.firstOrNull { it.profileId == id && id in profileIds } ?: return false
-    return current.any { it.profileId == id && it.endpointId == candidate.endpointId } &&
+    val candidate = checked.firstOrNull { it.profileId == id && id in profileIds && it.gaming == gaming } ?: return false
+    return current.any { it.profileId == id && it.endpointId == candidate.endpointId && it.gaming == gaming } &&
         this in serverClusters(current, groups)
 }
 

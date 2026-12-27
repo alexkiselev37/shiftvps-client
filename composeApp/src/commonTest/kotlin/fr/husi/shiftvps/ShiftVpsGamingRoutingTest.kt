@@ -1,16 +1,30 @@
 package fr.husi.shiftvps
 
+import fr.husi.fmt.SingBoxOptions
+import fr.husi.fmt.toKxs
 import fr.husi.ktx.JSONMap
+import fr.husi.ktx.asKxsMap
 import fr.husi.platform.Platform
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ShiftVpsGamingRoutingTest {
+    private fun naiveOutbound(tag: String = "proxy", uot: Any? = true): JSONMap = mutableMapOf(
+        "tag" to tag, "type" to "naive", "udp_over_tcp" to uot,
+    )
+
+    private fun remoteDns(target: String = "proxy") = mapOf(
+        "tag" to "$target-dns", "type" to "https", "detour" to target, "server" to "dns.quad9.net",
+    )
+
     private fun options(platform: Platform): JSONMap = mutableMapOf<String, Any?>(
+        "outbounds" to listOf(naiveOutbound()),
         "route" to mapOf("rules" to listOf(mapOf("action" to "route", "outbound" to "proxy")), "final" to "proxy"),
-        "dns" to mapOf("rules" to listOf(mapOf("server" to "dns-fake")), "final" to "proxy-dns"),
+        "dns" to mapOf("rules" to listOf(mapOf("server" to "dns-fake")), "final" to "proxy-dns",
+            "servers" to listOf(remoteDns())),
     ).also { enforceManagedRouting(it, platform) }
 
     private fun rules(options: JSONMap, section: String) =
@@ -50,6 +64,186 @@ class ShiftVpsGamingRoutingTest {
                 assertTrue(rules(config, "dns").any { matchesApp(it, path) && it["server"] == MANAGED_DNS_TAG }, path)
             }
             assertEquals("proxy", rules(config, "route").last()["outbound"])
+            enforceManagedRouting(config, platform, managedProfile = true, gaming = true)
+            for (path in paths) {
+                val routes = rules(config, "route").filter { matchesApp(it, path) }
+                assertTrue(routes.isNotEmpty(), path)
+                assertTrue(routes.all { it["outbound"] == "proxy" && "network" !in it && "port" !in it }, path)
+                val dns = rules(config, "dns").filter { matchesApp(it, path) }
+                assertTrue(dns.isNotEmpty() && dns.all { it["server"] == "proxy-dns" }, path)
+            }
+        }
+    }
+
+    @Test
+    fun `gaming mode is managed only and switches both ways without consuming custom rules`() {
+        for (platform in listOf(Platform.Windows, Platform.MacOs, Platform.Linux, Platform.Android)) {
+            val customRoute = mapOf("domain_suffix" to listOf("steampowered.com"), "outbound" to "direct")
+            val customDns = mapOf("domain_suffix" to listOf("ru"), "inbound" to listOf("tun-in"),
+                "query_type" to listOf("A", "AAAA"), "action" to "route", "server" to "other")
+            val config: JSONMap = mutableMapOf(
+                "inbounds" to listOf(mapOf("type" to "tun", "tag" to "tun-in")),
+                "outbounds" to listOf(naiveOutbound()),
+                "route" to mapOf("final" to "proxy", "rules" to listOf(customRoute)),
+                "dns" to mapOf("final" to "proxy-dns", "rules" to listOf(customDns),
+                    "servers" to listOf(remoteDns())),
+            )
+            enforceManagedRouting(config, platform)
+            val unmanaged = config.toString()
+            enforceManagedRouting(config, platform, gaming = true)
+            assertEquals(unmanaged, config.toString())
+            enforceManagedRouting(config, platform, managedProfile = true)
+            val ordinary = config.toString()
+            enforceManagedRouting(config, platform, managedProfile = true, gaming = true)
+            val gaming = config.toString()
+            enforceManagedRouting(config, platform, managedProfile = true, gaming = true)
+            assertEquals(gaming, config.toString())
+            val routes = rules(config, "route")
+            val dns = rules(config, "dns")
+            assertEquals(customRoute, routes.last())
+            assertEquals(customDns, dns.last())
+            for (domain in gamingDirectSuffixes + riotTunnelSuffixes) {
+                fun match(rule: Map<*, *>) = (rule["domain_suffix"] as? List<*>)?.any {
+                    domain == it || domain.endsWith(".$it")
+                } == true
+                val direct = domain.endsWith(".ru")
+                assertEquals(if (direct) MANAGED_DIRECT_TAG else "proxy", routes.first(::match)["outbound"], domain)
+                val queries = dns.filter(::match)
+                assertEquals("shiftvps-fake-dns", queries.first()["server"], domain)
+                assertEquals(listOf("A", "AAAA"), queries.first()["query_type"], domain)
+                assertEquals(if (direct) MANAGED_DNS_TAG else "proxy-dns", queries[1]["server"], domain)
+            }
+            enforceManagedRouting(config, platform, managedProfile = true)
+            assertEquals(ordinary, config.toString())
+        }
+    }
+
+    @Test
+    fun `switching game mode after changing servers removes obsolete route and DNS targets`() {
+        val config: JSONMap = mutableMapOf(
+            "route" to mapOf("final" to "first"),
+            "dns" to mapOf("final" to "first-dns"),
+        )
+        enforceManagedRouting(config, Platform.Windows, managedProfile = true)
+        for ((target, gaming) in listOf("second" to true, "third" to false)) {
+            config["outbounds"] = listOf(naiveOutbound(target))
+            config["route"] = mapOf("final" to target, "rules" to rules(config, "route"))
+            config["dns"] = mapOf("final" to "$target-dns", "rules" to rules(config, "dns"),
+                "servers" to listOf(remoteDns(target)))
+            enforceManagedRouting(config, Platform.Windows, managedProfile = true, gaming = gaming)
+            val routes = rules(config, "route").filter { matchesApp(it, "D:/Games/cs2.exe") }
+            val dns = rules(config, "dns").filter { matchesApp(it, "D:/Games/cs2.exe") }
+            assertEquals(setOf(if (gaming) target else MANAGED_DIRECT_TAG), routes.map { it["outbound"] }.toSet())
+            assertEquals(setOf(if (gaming) "$target-dns" else MANAGED_DNS_TAG), dns.map { it["server"] }.toSet())
+            assertEquals(target, rules(config, "route").single { it["domain_suffix"] == riotTunnelSuffixes }["outbound"])
+        }
+    }
+
+    @Test
+    fun `gaming tunnels Android packages and keeps system and service exceptions ahead of games`() {
+        for (platform in listOf(Platform.Windows, Platform.MacOs, Platform.Linux, Platform.Android)) {
+            val config = options(platform)
+            enforceManagedRouting(config, platform, managedProfile = true, gaming = true)
+            val routes = rules(config, "route")
+            val dns = rules(config, "dns")
+            for (section in listOf(routes, dns)) {
+                val key = if (section === routes) "outbound" else "server"
+                val direct = if (section === routes) MANAGED_DIRECT_TAG else MANAGED_DNS_TAG
+                val beforeGames = section.filter { key in it }.takeWhile { it[key] == direct }
+                val suffixes = beforeGames.flatMap { (it["domain_suffix"] as? List<*>).orEmpty() }
+                assertTrue(listOf("ru", "xn--p1ai", "vk.com", "yastatic.net").all { it in suffixes })
+                when (platform) {
+                    Platform.Android -> {
+                        assertTrue(beforeGames.any { (it["domain"] as? List<*>)?.contains("mtalk.google.com") == true })
+                        val game = section.single { it["package_name"] == gamingAndroidPackages.toList() }
+                        assertEquals(if (section === routes) "proxy" else "proxy-dns", game[key])
+                        assertFalse("network" in game || "port" in game)
+                    }
+                    Platform.Windows -> {
+                        assertTrue("notify.windows.com" in suffixes)
+                        assertTrue(beforeGames.any { matchesApp(it, "C:/Program Files/MAX/max.exe") })
+                    }
+                    Platform.MacOs -> assertTrue("push.apple.com" in suffixes)
+                    Platform.Linux -> assertTrue(beforeGames.any { matchesApp(it, "/opt/yandex/browser/yandex_browser") })
+                }
+            }
+            assertTrue(routes.takeWhile { it["outbound"] != "proxy" }.any {
+                it["network"] == listOf("tcp") && it["port"] == listOf(22) && it["outbound"] == MANAGED_DIRECT_TAG
+            })
+        }
+    }
+
+    @Test
+    fun `gaming accepts the serialized managed Naive and remote HTTPS DNS path`() {
+        for (uot in listOf(true, SingBoxOptions.UDPOverTCPOptions().apply { enabled = true }.asKxsMap())) {
+            val config = SingBoxOptions.MyOptions().apply {
+                route = SingBoxOptions.MyRouteOptions().apply { final_ = "proxy" }
+                outbounds = mutableListOf(naiveOutbound(uot = uot), naiveOutbound("unselected", false))
+                dns = SingBoxOptions.MyDNSOptions().apply {
+                    final_ = "dns-remote"
+                    servers = mutableListOf(
+                        SingBoxOptions.NewDNSServerOptions_RemoteHTTPSDNSServerOptions().apply {
+                            type = "https"
+                            server = "dns.quad9.net"
+                            tag = "dns-remote"
+                            detour = "proxy"
+                        },
+                        SingBoxOptions.NewDNSServerOptions_LocalDNSServerOptions().apply {
+                            type = "local"
+                            tag = "dns-local"
+                        },
+                    )
+                }
+            }.toKxs().asKxsMap()
+            enforceManagedRouting(config, Platform.Windows, managedProfile = true, gaming = true)
+            assertEquals("proxy", rules(config, "route").first { matchesApp(it, "D:/Games/cs2.exe") }["outbound"])
+            assertEquals("dns-remote", rules(config, "dns").first { matchesApp(it, "D:/Games/cs2.exe") }["server"])
+        }
+    }
+
+    @Test
+    fun `gaming refuses missing ambiguous or direct defaults before changing the options`() {
+        fun candidate(
+            outbounds: List<*> = listOf(naiveOutbound()),
+            servers: List<*> = listOf(remoteDns()),
+            routeTag: String? = "proxy",
+            dnsTag: String? = "proxy-dns",
+        ): JSONMap = mutableMapOf(
+            "outbounds" to outbounds,
+            "route" to mapOf("final" to routeTag),
+            "dns" to mapOf("final" to dnsTag, "servers" to servers),
+        )
+        for (config in listOf(
+            candidate(routeTag = null), candidate(dnsTag = null),
+            candidate(routeTag = "direct", outbounds = listOf(naiveOutbound("direct")),
+                servers = listOf(remoteDns() + ("detour" to "direct"))),
+            candidate(dnsTag = MANAGED_DNS_TAG, servers = listOf(remoteDns() + ("tag" to MANAGED_DNS_TAG))),
+            candidate(outbounds = emptyList<Any>()),
+            candidate(outbounds = listOf(naiveOutbound("other"))),
+            candidate(outbounds = listOf(naiveOutbound(), naiveOutbound())),
+            candidate(outbounds = listOf(naiveOutbound(), mapOf("type" to "direct", "tag" to "proxy"))),
+            candidate(outbounds = listOf(naiveOutbound() + ("type" to "socks"))),
+            candidate(outbounds = listOf(naiveOutbound() - "udp_over_tcp")),
+            candidate(outbounds = listOf(naiveOutbound(uot = false))),
+            candidate(outbounds = listOf(naiveOutbound(uot = "true"))),
+            candidate(outbounds = listOf(naiveOutbound(uot = mapOf("enabled" to false)))),
+            candidate(servers = emptyList<Any>()),
+            candidate(servers = listOf(remoteDns("other"))),
+            candidate(servers = listOf(remoteDns(), remoteDns())),
+            candidate(servers = listOf(remoteDns(), remoteDns() + ("type" to "local"))),
+            candidate(servers = listOf(remoteDns() + ("type" to "local"))),
+            candidate(servers = listOf(remoteDns() + ("type" to "fakeip"))),
+            candidate(servers = listOf(remoteDns() - "detour")),
+            candidate(servers = listOf(remoteDns() + ("detour" to "direct"))),
+            candidate(servers = listOf(remoteDns() + ("detour" to "other"))),
+        )) {
+            val before = config.toString()
+            assertFailsWith<IllegalArgumentException> {
+                enforceManagedRouting(config, Platform.Windows, managedProfile = true, gaming = true)
+            }
+            assertEquals(before, config.toString())
+            enforceManagedRouting(config, Platform.Windows, managedProfile = true)
+            assertEquals(MANAGED_DIRECT_TAG, rules(config, "route").first { matchesApp(it, "D:/Games/cs2.exe") }["outbound"])
         }
     }
 

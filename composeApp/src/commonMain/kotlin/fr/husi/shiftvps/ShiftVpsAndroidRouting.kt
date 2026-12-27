@@ -59,6 +59,16 @@ internal fun shouldAppendAndroidVpnHttpProxy(requested: Boolean, hasInstalledMan
 
 internal data class AndroidAppRouting(val bypass: Boolean, val packages: Set<String>)
 
+/** Android excludes packages before the core can evaluate any of its routing rules. */
+internal class AndroidGameRouting(
+    gaming: Boolean,
+    games: Set<String>,
+    mandatoryDirect: Set<String>,
+) {
+    val directApps = if (gaming) mandatoryDirect else mandatoryDirect + games
+    val tunnelApps = if (gaming) games - mandatoryDirect else emptySet()
+}
+
 /** Merge managed exclusions into a connection snapshot without changing manual app preferences. */
 internal fun androidAppRouting(
     proxyApps: Boolean,

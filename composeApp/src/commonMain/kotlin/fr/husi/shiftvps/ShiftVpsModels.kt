@@ -22,6 +22,7 @@ data class ShiftVpsServer(
     val checking: Boolean = false,
     val reachable: Boolean? = null,
     val countryCode: String = "",
+    val gaming: Boolean = false,
 )
 
 data class ShiftVpsUiState(
@@ -401,7 +402,8 @@ internal data class ClientMetric(
 )
 
 internal fun rankServers(servers: List<ShiftVpsServer>): List<ShiftVpsServer> = servers.sortedWith(
-    compareBy<ShiftVpsServer> { if (it.reachable == true && it.latencyMs != null) 0 else 1 }
+    compareBy<ShiftVpsServer> { it.gaming }
+        .thenBy { if (it.reachable == true && it.latencyMs != null) 0 else 1 }
         .thenBy { it.latencyMs ?: Int.MAX_VALUE }
         .thenBy { it.id },
 )

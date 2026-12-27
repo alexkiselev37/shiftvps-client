@@ -37,6 +37,29 @@ class ShiftVpsServerGroupsTest {
     }
 
     @Test
+    fun `gaming checks the fastest direct route first and never falls back to regular or relay`() = runTest {
+        val candidates = listOf(
+            ServerCandidate(1, "regular", "Regular", latencyMs = 1),
+            ServerCandidate(2, "slow", "Game", latencyMs = 74, gaming = true),
+            ServerCandidate(3, "fast", "Game", latencyMs = 25, gaming = true),
+            ServerCandidate(4, "relay", "Relay", latencyMs = 2, gaming = true),
+        )
+        val group = ServerCluster(-2, "Game", listOf(1, 2, 3, 4), directProfileIds = listOf(1, 2, 3), gaming = true)
+        val tried = mutableListOf<Long>()
+        assertEquals(3L, chooseProfile(group, candidates))
+        assertEquals(2L, chooseConnectionProfile(group, candidates) {
+            tried += it.profileId
+            if (it.profileId == 2L) ServerProbeResult.Success(77)
+            else ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        })
+        assertEquals(listOf(3L, 2L), tried)
+        assertEquals(null, chooseConnectionProfile(group, candidates.filterNot { it.profileId == 2L }) {
+            assertEquals(3L, it.profileId)
+            ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        })
+    }
+
+    @Test
     fun `single selected route starts immediately while recovery still requires a working route`() = runTest {
         val candidates = listOf(ServerCandidate(1, "endpoint", "Direct"))
         val cluster = ServerCluster(-1, "Country", listOf(1), directProfileIds = listOf(1))

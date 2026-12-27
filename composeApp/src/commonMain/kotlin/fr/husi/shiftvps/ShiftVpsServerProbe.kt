@@ -35,6 +35,23 @@ internal sealed interface ServerProbeResult {
     data class Inconclusive(val reason: ServerProbeFailure) : ServerProbeResult
 }
 
+// libcore/urltest dispatches http3 directly to the chosen outbound's UDP dialer.
+// Only change the protocol, never the approved hosts, and never retry gaming over ordinary HTTPS.
+internal fun transportProbeUrl(url: String, gaming: Boolean): String {
+    if (!gaming) return url
+    require(url in ShiftVpsPolicy.ALLOWED_PROBE_URLS)
+    return url.replaceFirst("https://", "http3://")
+}
+
+internal suspend fun probeSelectableProfile(
+    core: CoreClient, profile: ProxyEntity, latency: ShiftVpsLatency,
+): ServerProbeResult {
+    if (!profile.requireBean().isGamingProfile()) return probeManagedProfile(core, profile, latency)
+    return probeActivePath(latency.testUrl) { url ->
+        probeManagedProfile(core, profile, latency.copy(testUrl = url, timeoutMs = latency.timeoutMs.coerceAtMost(3500)))
+    }
+}
+
 internal suspend fun probeManagedProfile(
     core: CoreClient, profile: ProxyEntity, latency: ShiftVpsLatency,
 ): ServerProbeResult {
@@ -44,7 +61,7 @@ internal suspend fun probeManagedProfile(
         val plugins = withContext(Dispatchers.IO) {
             buildPluginSpecs(config.metadata, initPlugins(config.metadata, cache))
         }
-        probeServer(core, config, latency, plugins)
+        probeServer(core, config, latency, plugins, gaming = profile.requireBean().isGamingProfile())
     } catch (error: Exception) {
         if (error is CancellationException) throw error
         ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
@@ -56,15 +73,18 @@ internal suspend fun probeServer(
     config: ConfigBuildResult,
     latency: ShiftVpsLatency,
     plugins: List<PluginProcessSpec>,
+    gaming: Boolean = false,
 ): ServerProbeResult = measureServer {
     core.standaloneUrlTest(
-        config.configJson, config.metadata.mainTag, latency.testUrl,
+        config.configJson, config.metadata.mainTag, transportProbeUrl(latency.testUrl, gaming),
         latency.timeoutMs, urlTestOptions(false, false), plugins,
     )
 }
 
-internal suspend fun probeActiveServer(core: CoreClient, latency: ShiftVpsLatency, url: String): ServerProbeResult =
-    measureServer { core.urlTest("", url, latency.timeoutMs, urlTestOptions(false, false)) }
+internal suspend fun probeActiveServer(
+    core: CoreClient, latency: ShiftVpsLatency, url: String, gaming: Boolean = false,
+): ServerProbeResult =
+    measureServer { core.urlTest("", transportProbeUrl(url, gaming), latency.timeoutMs, urlTestOptions(false, false)) }
 
 private suspend fun measureServer(measure: suspend () -> Int): ServerProbeResult = try {
     val measured = measure()

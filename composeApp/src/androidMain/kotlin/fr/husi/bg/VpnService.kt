@@ -28,6 +28,7 @@ import fr.husi.resources.reboot_required
 import fr.husi.resources.shiftvps_android_lockdown_notice
 import fr.husi.shiftvps.androidAppRouting
 import fr.husi.shiftvps.isManagedProfileCompatible
+import fr.husi.shiftvps.AndroidGameRouting
 import fr.husi.shiftvps.installedGamingPackages
 import fr.husi.shiftvps.requiredDirectAndroidPackages
 import fr.husi.shiftvps.managedAndroidPackagesForProfile
@@ -220,10 +221,12 @@ class VpnService : BaseVpnService(),
         val packageName = packageName
         val proxyApps = DataStore.proxyApps.getBlocking()
         val profile = proxy.profile
-        val managedDirectApps = requiredDirectAndroidPackages + installedGamingPackages(packageManager) + managedAndroidPackagesForProfile(
+        val mandatoryDirect = requiredDirectAndroidPackages + managedAndroidPackagesForProfile(
             managedAndroidRoutingSnapshot.getBlocking(), profile.id, profile.groupId,
             runBlocking { isManagedProfileCompatible(profile) },
         )
+        val games = AndroidGameRouting(metadata.managedGaming, installedGamingPackages(packageManager), mandatoryDirect)
+        val managedDirectApps = games.directApps
         val hasInstalledManagedApps = managedDirectApps.any { name ->
             runCatching {
                 packageManager.getPackageInfo(name, 0)
@@ -251,7 +254,7 @@ class VpnService : BaseVpnService(),
             val selectedApps = DataStore.packages.getBlocking().filterTo(HashSet()) { it.isNotBlank() }
             val bypassMode = DataStore.bypassMode.getBlocking()
             // Rules matching an app only work if that app's traffic enters the VPN.
-            val ruleApps = resolveRuleApps(metadata.ruleApps) { allApps }
+            val ruleApps = resolveRuleApps(metadata.ruleApps) { allApps } + games.tunnelApps
             val appRouting = androidAppRouting(
                 proxyApps, bypassMode, needBypassRootUid, selectedApps, ruleApps,
                 managedDirectApps, packageName,

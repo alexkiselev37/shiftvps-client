@@ -24,6 +24,21 @@ class ShiftVpsAndroidRoutingTest {
     private val directApps = setOf("ru.oneme.app", "ru.yandex.taxi", "ru.rostel")
 
     @Test
+    fun `gaming includes installed games even in per-app mode and preserves protected apps`() {
+        val games = setOf("com.example.somegame", "com.valvesoftware.android.steam.community", "ru.oneme.app")
+        for (gaming in listOf(false, true, false)) {
+            val mode = AndroidGameRouting(gaming, games, directApps)
+            for (bypass in listOf(true, false)) {
+                val selection = if (bypass) games else directApps
+                val routing = requireNotNull(androidAppRouting(true, bypass, false, selection,
+                    mode.tunnelApps, mode.directApps, ownPackage) { error("unexpected lookup") })
+                for (app in games - directApps) assertEquals(gaming, (app in routing.packages) != routing.bypass)
+                for (app in directApps) assertEquals(routing.bypass, app in routing.packages)
+            }
+        }
+    }
+
+    @Test
     fun `actual backend policy fixtures match strict new parsing and unchanged legacy parsing`() {
         val input = checkNotNull(javaClass.getResourceAsStream("/shiftvps/android-routing-backend-fixtures.json"))
         val document = clientJson.parseToJsonElement(input.use { it.readBytes().toString(Charsets.UTF_8) }) as JsonObject

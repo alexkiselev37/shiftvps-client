@@ -291,6 +291,14 @@ class ConfigBuilderTest : HusiKoinTest() {
         assertEquals("198.51.100.0/24", parseDnsServers(manualConfig)[TAG_DNS_FAKE]?.get("inet4_range")?.jsonPrimitive?.content)
         assertEquals(null, manualConfig.metadata.managedFakeIpv4Range)
         assertEquals(null, buildConfig(managed, forTest = true).metadata.managedFakeIpv4Range)
+        assertEquals(false, managedConfig.metadata.managedGaming)
+        val game = managed.requireBean() as NaiveBean
+        game.name = "Игровой · fixture"
+        game.udpOverTcp = true
+        val gamingConfig = buildConfig(managed)
+        assertEquals(true, gamingConfig.metadata.managedGaming)
+        assertEquals(false, buildConfig(managed, forTest = true).metadata.managedGaming)
+        assertEquals(false, buildConfig(createProfile("Manual gaming").putBean(game)).metadata.managedGaming)
         assertEquals("198.51.100.0/24", DataStore.fakeDNSRange4.get())
     }
 

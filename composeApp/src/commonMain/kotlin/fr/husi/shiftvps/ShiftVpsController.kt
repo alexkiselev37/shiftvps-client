@@ -316,7 +316,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 var failure = ServerProbeFailure.Unknown
                 suspend fun checkPath() = assessActivePath(latency.testUrl) { url ->
                     if (!current()) ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
-                    else probeActiveServer(core, latency, url).also {
+                    else probeActiveServer(core, latency, url, cluster.gaming).also {
                         if (it is ServerProbeResult.Inconclusive) failure = it.reason
                     }
                 }
@@ -629,7 +629,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             var failure = ServerProbeFailure.Unknown
             val before = BackendState.status.value.speed?.rxTotal
             val resultHealth = assessActivePath(latency.testUrl) { url ->
-                val result = probeActiveServer(core, latency, url)
+                val result = probeActiveServer(core, latency, url, profile.requireBean().isGamingProfile())
                 if (result is ServerProbeResult.Inconclusive) failure = result.reason
                 result
             }
@@ -697,11 +697,14 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                     val token = verifiedConnectionToken()
                     if (!current()) return@withLock
                     applyManagedPolicy(policy)
-                    val resolved = prepareConnectionProfile(row, ::current)
+                    val resolved = prepareConnectionProfile(row, candidates, ::current) ?: throw ClientApiException("no_server")
                     val selected = profiles.firstOrNull { it.id == resolved } ?: throw ClientApiException("no_server")
                     if (!isManagedProfileCompatible(selected)) throw ClientApiException("unsupported_transport")
-                    userSelectedServer = true
-                    reloadManagedRoute(id, selected, token, ::current)
+                    val switched = reloadManagedRoute(id, selected, token, {
+                        current() && row.matchesCheckedRoute(resolved, candidates, this@ShiftVpsController.candidates(), groups)
+                    })
+                    if (switched) userSelectedServer = true
+                    else if (current()) throw ClientApiException("no_server")
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     if (generation != sessionGeneration || revision != serverSelectionRevision) return@withLock
@@ -834,16 +837,22 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 val row = serverClusters(candidates, groups).firstOrNull { it.id == groupId }
                     ?: throw ClientApiException("no_server")
                 applyManagedPolicy(policy)
-                val selected = prepareConnectionProfile(row, ::current) ?: throw ClientApiException("no_server")
-                val selectedProfile = profiles.firstOrNull { it.id == selected } ?: throw ClientApiException("no_server")
-                if (!isManagedProfileCompatible(selectedProfile)) throw ClientApiException("unsupported_transport")
-                storeManagedAndroidRouting(selectedProfile, policy)
-                if (!current()) return@launch
-                selectedProfileId = selected
-                connectionPending = true
-                connectionRequestId = Any()
-                DataStore.selectedProxy.set(selected)
-                DataStore.configurationStore.int("shiftvps.active_policy_version").set(policy.version)
+                val selected = prepareConnectionProfile(row, candidates, ::current) ?: throw ClientApiException("no_server")
+                sessionWrites.withLock {
+                    if (!current()) return@launch
+                    if (!row.matchesCheckedRoute(selected, candidates, this@ShiftVpsController.candidates(), groups)) {
+                        throw ClientApiException("no_server")
+                    }
+                    val selectedProfile = profiles.firstOrNull { it.id == selected } ?: throw ClientApiException("no_server")
+                    if (!isManagedProfileCompatible(selectedProfile)) throw ClientApiException("unsupported_transport")
+                    storeManagedAndroidRouting(selectedProfile, policy)
+                    if (!current()) return@launch
+                    selectedProfileId = selected
+                    connectionPending = true
+                    connectionRequestId = Any()
+                    DataStore.selectedProxy.set(selected)
+                    DataStore.configurationStore.int("shiftvps.active_policy_version").set(policy.version)
+                }
                 if (!current()) {
                     connectionPending = false
                     return@launch
@@ -982,7 +991,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             }
             val parsed = withContext(Dispatchers.Default) { RawUpdater.parseRaw(feed) }
                 ?.takeIf { it.isNotEmpty() } ?: throw ClientApiException("invalid_feed")
-            val compatible = prepareManagedFeed(parsed)
+            val compatible = prepareManagedFeed(parsed, manifest.serverGroups)
             if (generation != sessionGeneration) return
             val previousSelectedProfile: Long?
             val previousGroup: Long?
@@ -1120,13 +1129,16 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     }
 
     private suspend fun prepareConnectionProfile(
-        cluster: ServerCluster, current: () -> Boolean, allowUnverified: Boolean = true,
+        cluster: ServerCluster, snapshot: List<ServerCandidate>, current: () -> Boolean,
     ): Long? {
         if (!current()) throw CancellationException()
-        return chooseConnectionProfile(cluster, candidates(), allowUnverified = allowUnverified) { candidate ->
+        return chooseConnectionProfile(cluster, snapshot) { candidate ->
             if (!current()) throw CancellationException()
             val profile = profiles.firstOrNull { it.id == candidate.profileId } ?: throw CancellationException()
-            val result = probeManagedProfile(core, profile, policy.latency)
+            if (diagnosticServerId(profile) != candidate.endpointId || profile.requireBean().isGamingProfile() != candidate.gaming) {
+                throw ClientApiException("no_server")
+            }
+            val result = probeSelectableProfile(core, profile, policy.latency)
             if (!current()) throw CancellationException()
             measurements[profile.id] = candidate.copy(latencyMs = (result as? ServerProbeResult.Success)?.latencyMs,
                 checked = true, checking = false, probeFailure = (result as? ServerProbeResult.Inconclusive)?.reason)
@@ -1147,35 +1159,42 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         publishProfiles()
         val gate = Semaphore(policy.latency.concurrency)
         try {
-            profiles.toList().map { profile ->
+            // A successful TCP handshake is not evidence that the gaming route can carry datagrams.
+            profiles.groupBy { diagnosticServerId(it) to it.requireBean().isGamingProfile() }.map { (key, members) ->
                 launch {
                     gate.withPermit {
+                        val (endpoint, gaming) = key
+                        val profile = members.firstOrNull { it.id == selectedProfileId } ?: members.first()
                         val result = if (state.value.serviceState.connected && profile.id == selectedProfileId &&
                             DataStore.currentProfile.get() == profile.id
                         ) {
                             val policyLatency = policy.latency
-                            probeActivePath(policyLatency.testUrl) { url -> probeActiveServer(core, policyLatency, url) }
-                        } else probeManagedProfile(core, profile, policy.latency)
+                            probeActivePath(policyLatency.testUrl) { url -> probeActiveServer(core, policyLatency, url, gaming) }
+                        } else probeSelectableProfile(core, profile, policy.latency)
                         if (link.available != null && link != network.value) return@withPermit
                         val latency = (result as? ServerProbeResult.Success)?.latencyMs
                         val failure = (result as? ServerProbeResult.Inconclusive)?.reason
                         if (failure != null) Logs.w("ShiftVPS server probe inconclusive: ${failure.name}")
-                        measurements[profile.id] = candidate(profile).copy(
-                            latencyMs = latency, checking = false, checked = true, probeFailure = failure,
-                        )
+                        for (member in members) {
+                            val current = profiles.firstOrNull { it.id == member.id } ?: continue
+                            if (diagnosticServerId(current) != endpoint || current.requireBean().isGamingProfile() != gaming) continue
+                            measurements[current.id] = candidate(current).copy(
+                                latencyMs = latency, checking = false, checked = true, probeFailure = failure,
+                            )
+                        }
                         publishProfiles()
                     }
                 }
             }.joinAll()
             if (link.available != null && link != network.value) return@coroutineScope
             // One bounded batch per survey; failure rows are most useful when a large list is probed.
-            candidates().sortedBy { if (it.checked && it.latencyMs == null) 0 else 1 }.take(20).forEach { candidate ->
+            candidates().filterNot { it.gaming }.sortedBy { if (it.checked && it.latencyMs == null) 0 else 1 }.take(20).forEach { candidate ->
                 profiles.firstOrNull { it.id == candidate.profileId }?.let { profile ->
                     metric("latency_sample", profile, candidate.latencyMs, candidate.probeFailure?.metricCode)
                 }
             }
             if (!userSelectedServer && !state.value.serviceState.started && !connectionPending && !connectionPreparation.isLocked) {
-                state.value.servers.firstOrNull { it.reachable == true }?.let { best ->
+                state.value.servers.firstOrNull { !it.gaming && it.reachable == true }?.let { best ->
                     state.update { it.copy(selectedId = best.id) }
                     publishProfiles()
                 }
@@ -1197,7 +1216,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             val selected = pinned?.let { profileId -> clusters.firstOrNull { profileId in it.profileIds }?.id }
                 ?: current.selectedId?.takeIf { id -> servers.any { it.id == id } }
                 ?: selectedProfileId?.let { profileId -> clusters.firstOrNull { profileId in it.profileIds }?.id }
-                ?: servers.firstOrNull()?.id
+                ?: servers.firstOrNull { !it.gaming }?.id
             if (pinned == null) {
                 selectedProfileId = clusters.firstOrNull { it.id == selected }?.let { chooseProfile(it, candidates) }
             }
@@ -1208,9 +1227,10 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
 
     private fun candidate(profile: ProxyEntity): ServerCandidate {
         val endpoint = diagnosticServerId(profile)
-        return measurements[profile.id]?.takeIf { it.endpointId == endpoint }
+        val gaming = profile.requireBean().isGamingProfile()
+        return measurements[profile.id]?.takeIf { it.endpointId == endpoint && it.gaming == gaming }
             ?.copy(name = profile.displayName())
-            ?: ServerCandidate(profile.id, endpoint, profile.displayName())
+            ?: ServerCandidate(profile.id, endpoint, profile.displayName(), gaming = gaming)
     }
 
     private fun candidates(): List<ServerCandidate> = profiles.map(::candidate)

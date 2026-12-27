@@ -100,6 +100,7 @@ import fr.husi.platform.PlatformInfo
 import fr.husi.repository.resolveRepository
 import fr.husi.shiftvps.SHIFT_VPS_MANAGED_GROUP
 import fr.husi.shiftvps.enforceManagedRouting
+import fr.husi.shiftvps.isGamingProfile
 import io.github.xchacha20_poly1305.kpuri.Url
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonPrimitive
@@ -229,6 +230,7 @@ class ConfigMetadata(
     val trafficGraph: Map<String, TrafficNode> = emptyMap(),
     val ruleApps: RuleApps = RuleApps(),
     val managedFakeIpv4Range: String? = null,
+    val managedGaming: Boolean = false,
 ) {
     data class IndexEntity(val chain: LinkedHashMap<Int, ProxyEntity>)
 }
@@ -1777,7 +1779,9 @@ suspend fun buildConfig(
                 mergeJson(jsonMap, this)
             }
         }
-        val managedFakeIpv4Range = enforceManagedRouting(optionsMap, managedProfile = managedProfile)
+        val managedGaming = managedProfile && proxy.requireBean().isGamingProfile()
+        val managedFakeIpv4Range = enforceManagedRouting(optionsMap, managedProfile = managedProfile,
+            gaming = managedGaming)
         ConfigBuildResult(
             kxs.encodeToString(optionsMap.toJsonElementKxs()),
             ConfigMetadata(
@@ -1789,6 +1793,7 @@ suspend fun buildConfig(
                 trafficGraph = trafficGraph,
                 ruleApps = RuleApps(ruleAppPackageNames, ruleAppPackageNameRegexes),
                 managedFakeIpv4Range = managedFakeIpv4Range,
+                managedGaming = managedGaming,
             ),
         )
     }

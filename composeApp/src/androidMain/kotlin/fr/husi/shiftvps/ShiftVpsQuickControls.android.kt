@@ -34,7 +34,7 @@ internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = w
         val saved = quickControlAccess(token) ?: return@withContext false
         val previous = DataStore.selectedProxy.get()
         val profiles = quickProfiles()
-        val candidates = profiles.map { ServerCandidate(it.id, diagnosticServerId(it), it.displayName(), it.ping.takeIf { ping -> ping > 0 }) }
+        val candidates = profiles.map { it.quickCandidate() }
         val cluster = serverClusters(candidates, saved.groups).firstOrNull { profileId in it.profileIds } ?: return@withContext false
         val policy = saved.policy
         applyManagedPolicy(policy)
@@ -42,12 +42,12 @@ internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = w
             val core = GlobalContext.get().get<CoreClient>()
             chooseConnectionProfile(cluster, candidates) { candidate ->
                 val profile = profiles.first { it.id == candidate.profileId }
-                probeManagedProfile(core, profile, policy.latency)
+                probeSelectableProfile(core, profile, policy.latency)
             }
         } ?: return@withContext false
         val endpoint = candidates.first { it.profileId == resolved }.endpointId
         val profile = quickProfiles().firstOrNull {
-            it.id == resolved && diagnosticServerId(it) == endpoint
+            it.id == resolved && diagnosticServerId(it) == endpoint && it.requireBean().isGamingProfile() == cluster.gaming
         } ?: return@withContext false
         val latest = quickControlAccess(token) ?: return@withContext false
         if (!saved.sameRoutePolicy(latest) || platformShiftVpsTokenStore().load() != token ||
@@ -63,13 +63,15 @@ internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = w
     }
 }
 
+private fun ProxyEntity.quickCandidate() = ServerCandidate(
+    id, diagnosticServerId(this), displayName(), ping.takeIf { it > 0 }, gaming = requireBean().isGamingProfile(),
+)
+
 internal suspend fun managedQuickServerChoices(): List<QuickServerChoice> = withContext(Dispatchers.IO) {
     val token = platformShiftVpsTokenStore().load() ?: return@withContext emptyList()
     val saved = quickControlAccess(token) ?: return@withContext emptyList()
     val profiles = quickProfiles()
-    val candidates = profiles.map {
-        ServerCandidate(it.id, diagnosticServerId(it), it.displayName(), it.ping.takeIf { ping -> ping > 0 })
-    }
+    val candidates = profiles.map { it.quickCandidate() }
     val selected = DataStore.selectedProxy.get()
     serverClusters(candidates, saved.groups).mapNotNull { cluster ->
         chooseProfile(cluster, candidates, selected)?.let { profile ->

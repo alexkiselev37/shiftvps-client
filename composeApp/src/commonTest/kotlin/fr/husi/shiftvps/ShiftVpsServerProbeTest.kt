@@ -57,6 +57,30 @@ class ShiftVpsServerProbeTest {
     }
 
     @Test
+    fun `gaming uses only UDP over both approved targets and never reuses a TCP result`() = runTest {
+        val links = mutableListOf<String>()
+        val core = object : FakeCoreClient() {
+            override suspend fun standaloneUrlTest(
+                config: String, tag: String, link: String, timeoutMs: Int,
+                options: URLTestOptions, plugins: List<PluginProcessSpec>,
+            ): Int {
+                assertEquals("real-proxy", tag)
+                links += link
+                if (link.startsWith("http3://")) throw CoreRpcException(Status.Code.DEADLINE_EXCEEDED, "timeout")
+                return 1
+            }
+        }
+        val targets = ShiftVpsPolicy.ALLOWED_PROBE_URLS
+        val result = probeActivePath(targets.first()) { url ->
+            probeServer(core, config, latency.copy(testUrl = url), emptyList(), gaming = true)
+        }
+        assertEquals(ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout), result)
+        assertEquals(targets.map { it.replaceFirst("https://", "http3://") }, links)
+        assertEquals(ServerProbeResult.Success(1), probeServer(core, config, latency, emptyList()))
+        assertFailsWith<IllegalArgumentException> { transportProbeUrl("https://unknown.example", true) }
+    }
+
+    @Test
     fun `core failures stay inconclusive and expose only fixed safe diagnostic codes`() = runTest {
         for ((code, expected) in listOf(
             Status.Code.UNAVAILABLE to ServerProbeFailure.CoreUnavailable,

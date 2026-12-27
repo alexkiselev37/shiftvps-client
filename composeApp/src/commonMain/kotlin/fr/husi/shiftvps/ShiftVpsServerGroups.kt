@@ -11,11 +11,13 @@ internal data class ServerCandidate(
     val checked: Boolean = false,
     val checking: Boolean = false,
     val probeFailure: ServerProbeFailure? = null,
+    val gaming: Boolean = false,
 )
 
 internal data class ServerCluster(
     val id: Long, val name: String, val profileIds: List<Long>, val countryCode: String = "",
     val directProfileIds: List<Long> = emptyList(),
+    val gaming: Boolean = false,
 )
 
 // Several profiles may all lead to one location. A partial survey or a local
@@ -43,7 +45,8 @@ internal fun managedServiceProfileId(
 
 internal fun serverClusters(candidates: List<ServerCandidate>, groups: List<ShiftVpsServerGroup>): List<ServerCluster> {
     val validGroups = groups.take(256).filter { group ->
-        group.id.length in 1..128 && group.name.length in 1..80 && group.name.none(Char::isISOControl) &&
+        group.id.length in 1..128 && group.id.none(Char::isISOControl) &&
+            group.name.length in 1..80 && group.name.none(Char::isISOControl) &&
             group.endpointIds.size in 1..512 && group.endpointIds.all { it.matches(Regex("[0-9a-f]{64}")) } &&
             group.directEndpointIds.size <= group.endpointIds.size &&
             group.directEndpointIds.distinct().size == group.directEndpointIds.size &&
@@ -56,20 +59,23 @@ internal fun serverClusters(candidates: List<ServerCandidate>, groups: List<Shif
     val clusters = linkedMapOf<Long, ServerCluster>()
     for (candidate in candidates) {
         val authoritative = claims[candidate.endpointId]?.singleOrNull()
-        val rowId = authoritative?.let { logicalRowId(it.id) } ?: candidate.profileId
-        val name = authoritative?.name ?: candidate.name
+        if (candidate.gaming && (authoritative == null || candidate.endpointId !in authoritative.directEndpointIds)) continue
+        val rowId = authoritative?.let { logicalRowId(if (candidate.gaming) "game\u0000${it.id}" else it.id) } ?: candidate.profileId
+        val name = authoritative?.let { if (candidate.gaming) "Игровой · ${it.name}" else it.name } ?: candidate.name
         val old = clusters[rowId]
         val country = authoritative?.countryCode?.takeIf { it.matches(Regex("[A-Za-z]{2}")) }?.uppercase().orEmpty()
         val direct = old?.directProfileIds.orEmpty() +
             listOfNotNull(candidate.profileId.takeIf { authoritative?.directEndpointIds?.contains(candidate.endpointId) == true })
-        clusters[rowId] = ServerCluster(rowId, name, old?.profileIds.orEmpty() + candidate.profileId, country, direct)
+        clusters[rowId] = ServerCluster(rowId, name, old?.profileIds.orEmpty() + candidate.profileId,
+            country, direct, candidate.gaming)
     }
     return clusters.values.toList()
 }
 
 /** Retest direct routes before relays. Within a tier, try new entries before old failures. */
 private fun orderedMembers(cluster: ServerCluster, candidates: List<ServerCandidate>): List<ServerCandidate> =
-    candidates.filter { it.profileId in cluster.profileIds }.sortedWith(
+    candidates.filter { it.profileId in cluster.profileIds && it.gaming == cluster.gaming &&
+        (!cluster.gaming || it.profileId in cluster.directProfileIds) }.sortedWith(
         compareBy<ServerCandidate> { if (it.profileId in cluster.directProfileIds) 0 else 1 }
             .thenBy { it.latencyMs?.takeIf { latency -> latency > 0 } ?: Int.MAX_VALUE }
             .thenBy { it.checked },
@@ -93,12 +99,12 @@ internal suspend fun chooseConnectionProfile(
     probe: suspend (ServerCandidate) -> ServerProbeResult,
 ): Long? {
     val ordered = orderedMembers(cluster, candidates)
-    if (allowUnverified && ordered.size == 1) return ordered.single().profileId
+    if (!cluster.gaming && allowUnverified && ordered.size == 1) return ordered.single().profileId
     for (candidate in ordered) {
         if (probe(candidate) is ServerProbeResult.Success) return candidate.profileId
     }
     // A test-site or core failure is inconclusive; retain the ability to try the preferred VPN route.
-    return if (allowUnverified) ordered.firstOrNull()?.profileId else null
+    return if (allowUnverified && !cluster.gaming) ordered.firstOrNull()?.profileId else null
 }
 
 internal suspend fun chooseRecoveryProfile(
@@ -166,7 +172,8 @@ internal fun clusterRow(
     val latency = measured?.latencyMs?.takeIf { it > 0 }
     // A failed request can also mean a bad test setup, a core error, or a test-site failure.
     val reachable = if (latency != null) true else null
-    return ShiftVpsServer(cluster.id, cluster.name, latency, members.any { it.checking }, reachable, cluster.countryCode)
+    return ShiftVpsServer(cluster.id, cluster.name, latency, members.any { it.checking }, reachable,
+        cluster.countryCode, cluster.gaming)
 }
 
 private fun logicalRowId(id: String): Long {
