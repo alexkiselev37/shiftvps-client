@@ -1,9 +1,11 @@
 package fr.husi.shiftvps
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -15,6 +17,51 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ShiftVpsConnectivityTest {
+    @Test
+    fun lossCancelsStaleProbesAndOnlyTheLastStableLinkResumesRecovery() = runTest {
+        val connected = MutableStateFlow(true)
+        val link = MutableStateFlow(ClientNetwork(1, true))
+        val started = mutableListOf<Long>()
+        val cancelled = mutableListOf<Long>()
+        backgroundScope.launch {
+            watchRecoveryNetwork(connected, link) { current ->
+                started += current.revision
+                try { awaitCancellation() } finally { cancelled += current.revision }
+            }
+        }
+        advanceTimeBy(4_001)
+        assertEquals(listOf(1L), started)
+        link.value = ClientNetwork(2, false)
+        runCurrent()
+        assertEquals(listOf(1L), cancelled)
+        advanceTimeBy(300_000)
+        link.value = ClientNetwork(3, true)
+        advanceTimeBy(2_000)
+        link.value = ClientNetwork(4, true)
+        advanceTimeBy(4_001)
+        assertEquals(listOf(1L, 4L), started)
+        connected.value = false
+        runCurrent()
+        assertEquals(listOf(1L, 4L), cancelled)
+        link.value = ClientNetwork(5, true)
+        advanceTimeBy(300_000)
+        assertEquals(listOf(1L, 4L), started)
+    }
+
+    @Test
+    fun disconnectWhileWaitingForTheNetworkCancelsThePendingRecovery() = runTest {
+        val connected = MutableStateFlow(true)
+        val link = MutableStateFlow(ClientNetwork(1, false))
+        var calls = 0
+        backgroundScope.launch { watchRecoveryNetwork(connected, link) { calls++ } }
+        advanceTimeBy(10_000)
+        link.value = ClientNetwork(2, true)
+        advanceTimeBy(3_900)
+        connected.value = false
+        advanceTimeBy(60_000)
+        assertEquals(0, calls)
+    }
+
     @Test
     fun retriesAreBoundedAndNewNetworkWakesAStaleFeed() = runTest {
         val link = MutableStateFlow(ClientNetwork())

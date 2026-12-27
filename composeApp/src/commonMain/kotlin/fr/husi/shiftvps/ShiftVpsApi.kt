@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import java.net.HttpURLConnection
@@ -163,7 +164,12 @@ internal class ShiftVpsApi(private val transport: ClientTransport = HttpsClientT
         val groups = document["server_groups"]?.let { element ->
             runCatching { clientJson.decodeFromJsonElement<List<ShiftVpsServerGroup>>(element) }.getOrNull()
         }.orEmpty()
-        return ShiftVpsManifest(account, policy, groups)
+        val deviceId = document["device"]?.let { device ->
+            val id = (device as? JsonObject)?.get("id") as? JsonPrimitive
+            id?.takeUnless { it.isString }?.longOrNull?.takeIf { it > 0 }
+                ?: throw ClientApiException("invalid_manifest")
+        }
+        return ShiftVpsManifest(account, policy, groups, deviceId)
     }
 
     suspend fun feed(token: String): String = request("GET", "/feed", token)

@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import fr.husi.bg.ServiceState
 import fr.husi.resources.*
 import fr.husi.shiftvps.ShiftVpsServer
+import fr.husi.shiftvps.suggestNetworkChange
 import fr.husi.shiftvps.ShiftVpsAccountActions
 import fr.husi.shiftvps.ShiftVpsAccessState
 import fr.husi.shiftvps.ShiftVpsConnectionHealth
@@ -432,8 +433,10 @@ private fun ServerContent(
                 }
             }
             val notice = when {
+                state.networkUnavailable && !state.serviceState.connected -> Res.string.shiftvps_waiting_network
                 state.refreshing -> Res.string.shiftvps_refreshing
                 state.probing -> Res.string.shiftvps_checking_servers
+                state.suggestNetworkChange && !state.serviceState.connected -> Res.string.shiftvps_try_another_network
                 state.serverRefreshFailed && state.servers.isNotEmpty() -> Res.string.shiftvps_servers_cached
                 else -> null
             }
@@ -561,7 +564,8 @@ private fun ConnectionCard(state: ShiftVpsUiState, installing: Boolean, onToggle
                 }
             }
             if (health == ShiftVpsConnectionHealth.Unreachable) {
-                Text(stringResource(Res.string.shiftvps_connection_unreachable_hint),
+                Text(stringResource(if (state.suggestNetworkChange) Res.string.shiftvps_try_another_network
+                    else Res.string.shiftvps_connection_unreachable_hint),
                     style = MaterialTheme.typography.bodyMedium, color = ShiftVpsPalette.Error,
                     modifier = Modifier.padding(top = 14.dp))
             }

@@ -12,7 +12,6 @@ import fr.husi.database.ProxyGroup
 import fr.husi.database.SagerDatabase
 import fr.husi.database.SubscriptionBean
 import fr.husi.database.preference.string
-import fr.husi.database.preference.long
 import fr.husi.database.preference.int
 import fr.husi.fmt.http.HttpBean
 import fr.husi.fmt.hysteria.HysteriaBean
@@ -74,7 +73,6 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     companion object {
         private const val FOREGROUND_REFRESH_GAP_MS = 30_000L
         private const val NETWORK_RESET_SETTLE_MS = 1_000L
-        private const val NETWORK_SETTLE_MS = 4_000L
         private val activeController = java.util.concurrent.atomic.AtomicReference<ShiftVpsController?>()
 
         /** Serializes a desktop installer with account verification and a queued connect action. */
@@ -132,6 +130,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     private var policy = ShiftVpsPolicy()
     private var account: ShiftVpsAccount? = null
     private var accountVerifiedAt = 0L
+    private var sessionOwner: String? = null
+    private var sessionDeviceId: Long? = null
     private var userSelectedServer = false
     private var selectedProfileId: Long? = null
     private var connectionPending = false
@@ -147,10 +147,6 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     private var metricOwner: String? = null
     private val repository = resolveRepository()
     private val core: CoreClient = GlobalContext.get().get()
-    private val cachedPolicy = DataStore.configurationStore.string("shiftvps.policy")
-    private val cachedAccount = DataStore.configurationStore.string("shiftvps.account")
-    private val cachedVerificationTime = DataStore.configurationStore.long("shiftvps.account_verified_at")
-    private val cachedGroups = DataStore.configurationStore.string("shiftvps.server_groups")
     private val cachedAccountIntents = DataStore.configurationStore.string("shiftvps.account_intents")
 
     val state: StateFlow<ShiftVpsUiState>
@@ -167,7 +163,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             scope.launch { if (owner.same(accountIdentity())) handleFailure(error) }
         }, signOut = { owner ->
             scope.launch { if (owner.same(accountIdentity())) logoutSession(notifyServer = false) }
-        })
+        }, accessObserved = ::checkAccountAccess)
     }
 
     init {
@@ -190,7 +186,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         scope.launch {
             var previous = ClientNetwork()
             network.collect { link ->
-                val changed = previous.available != null && link.available != null
+                val changed = link.available == false || (previous.available != null && link.available != null)
                 previous = link
                 if (changed) {
                     surveyJob?.cancel()
@@ -274,26 +270,20 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             }
         }
         scope.launch {
-            BackendState.status.map { it.state == ServiceState.Connected }.distinctUntilChanged().collectLatest { connected ->
-                if (connected) recoverActiveConnection()
-            }
+            watchRecoveryNetwork(BackendState.status.map { it.state.connected }, network, ::recoverActiveConnection)
         }
     }
 
-    private suspend fun recoverActiveConnection() {
-        var last: ClientNetwork? = null
+    private suspend fun recoverActiveConnection(link: ClientNetwork) {
+        if (network.value != link || !BackendState.status.value.state.connected) return
+        recoveryBudget.networkReady(link)
+        val context = currentCoroutineContext()
+        var initial = true
         var failures = 0
-        while (currentCoroutineContext().isActive) {
-            if (last == network.value) {
-                withTimeoutOrNull(nextHealthCheckMillis(failures)) { network.first { it != last } }
-            }
-            val link = network.first { it.available != false }
-            if (link != last) {
-                failures = 0
-                delay(NETWORK_SETTLE_MS)
-            }
-            val initialCheck = last == null
-            last = link
+        while (context.isActive && network.value == link) {
+            val initialCheck = initial
+            initial = false
+            if (!initialCheck) delay(nextHealthCheckMillis(failures))
             firstResponseJob?.join()
             // The first successful HTTP check already covers this startup interval.
             if (initialCheck && state.value.connectionHealth == ShiftVpsConnectionHealth.Verified) continue
@@ -301,7 +291,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             val groupId = state.value.selectedId ?: continue
             val generation = sessionGeneration
             val revision = serverSelectionRevision
-            fun current() = network.value == link && generation == sessionGeneration && revision == serverSelectionRevision &&
+            fun current() = context.isActive && network.value == link &&
+                generation == sessionGeneration && revision == serverSelectionRevision &&
                 selectedProfileId == profileId && state.value.selectedId == groupId &&
                 state.value.signedIn && state.value.accessState == ShiftVpsAccessState.Active &&
                 state.value.serviceState == ServiceState.Connected && BackendState.status.value.state.connected &&
@@ -325,18 +316,18 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 val health = confirmActivePath(::checkPath, ::received)
                 if (!current()) continue
                 failures = if (health == ShiftVpsConnectionHealth.Unreachable) (failures + 1).coerceAtMost(4) else 0
-                if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
+                if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.renew()
                 if (health == ShiftVpsConnectionHealth.Unreachable &&
                     state.value.connectionHealth == ShiftVpsConnectionHealth.Verified
                 ) metric("app_error", errorCode = failure.metricCode)
                 state.update { it.copy(connectionHealth = health) }
                 if (health != ShiftVpsConnectionHealth.Unreachable || !recoveryBudget.canAttempt(revision)) continue
-                val replacement = chooseRecoveryProfile(cluster, snapshot, profileId) { candidate ->
+                val replacement = findRecoveryRoute(cluster, snapshot, profileId, latency) { candidate, target ->
                     val profile = profiles.firstOrNull { it.id == candidate.profileId }
-                    if (!current() || profile == null || candidate.endpointId != diagnosticServerId(profile) ||
-                        !isManagedProfileCompatible(profile)) {
+                    if (!current() || before != received() || profile == null ||
+                        candidate.endpointId != diagnosticServerId(profile) || !isManagedProfileCompatible(profile)) {
                         ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
-                    } else probeManagedProfile(core, profile, latency)
+                    } else probeManagedProfile(core, profile, target)
                 }
                 if (!current() || surveyJob?.isActive == true || !connectionPreparation.tryLock()) continue
                 try {
@@ -351,7 +342,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                         delay(NETWORK_RESET_SETTLE_MS)
                         val afterReset = checkPath()
                         if (current()) {
-                            if (afterReset == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
+                            if (afterReset == ShiftVpsConnectionHealth.Verified) recoveryBudget.renew()
                             state.update { it.copy(connectionHealth = afterReset) }
                         }
                     } else {
@@ -388,20 +379,25 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         foregroundJob = scope.launch {
             state.update { it.copy(loading = true) }
             try {
-                if (currentToken() != null) {
-                    policy = runCatching { clientJson.decodeFromString<ShiftVpsPolicy>(cachedPolicy.get()).validated() }
-                        .getOrDefault(ShiftVpsPolicy())
-                    account = runCatching { clientJson.decodeFromString<ShiftVpsAccount>(cachedAccount.get()) }.getOrNull()
-                    accountVerifiedAt = cachedVerificationTime.get()
-                    profiles = managedProfiles()
-                    groups = runCatching {
-                        clientJson.decodeFromString<List<ShiftVpsServerGroup>>(cachedGroups.get())
-                    }.getOrDefault(emptyList())
+                val generation = sessionGeneration
+                val token = currentToken()
+                if (!token.isNullOrBlank()) {
+                    val saved = ShiftVpsAccessCache.load(token)
+                    val storedProfiles = if (saved != null) managedProfiles() else emptyList()
                     val rememberedProfile = if (state.value.serviceState.connected) DataStore.currentProfile.get()
                         else DataStore.selectedProxy.get()
+                    if (generation != sessionGeneration) return@launch
+                    sessionOwner = tokenOwner(token)
+                    sessionDeviceId = saved?.deviceId
+                    policy = saved?.policy ?: ShiftVpsPolicy()
+                    account = saved?.account
+                    accountVerifiedAt = saved?.verifiedAt ?: 0L
+                    profiles = storedProfiles
+                    groups = saved?.groups.orEmpty()
                     selectedProfileId = rememberedProfile.takeIf { id -> profiles.any { it.id == id } }
                     userSelectedServer = selectedProfileId != null
                     state.update { it.copy(signedIn = true, accountName = account?.name.orEmpty(), loading = false,
+                        policyVersion = policy.version, lastUpdatedMillis = saved?.feedUpdatedAt,
                         accessState = cachedAccessState(account, accountVerifiedAt)) }
                     publishProfiles()
                     if (state.value.serviceState.connected) checkFirstResponse()
@@ -443,8 +439,13 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                         tokenAccess.withLock {
                             if (sessionGeneration != generation) return@launch
                             stage = LoginStage.STORE
+                            forgetCachedProfiles()
+                            DataStore.configurationStore.edit { ShiftVpsAccessCache.clear(it) }
                             tokens.save(token)
+                            if (sessionGeneration != generation) return@launch
                             metricOwner = tokenOwner(token)
+                            sessionOwner = tokenOwner(token)
+                            sessionDeviceId = null
                         }
                         state.update { it.copy(authCode = null, signedIn = true, loading = true,
                             accessState = accessState(issued.accessActive)) }
@@ -494,13 +495,15 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             state.update { it.copy(summaryLoading = true, summaryError = null) }
             try {
                 val summary = api.accountSummary(token)
-                if (!state.value.signedIn || summaryToken() != token) return@launch
+                if (!state.value.signedIn || summaryToken() != token || generation != sessionGeneration) return@launch
+                checkAccountAccess(summary.device.id, summary.account.accessActive)
                 state.update { it.copy(summary = summary, accountName = summary.account.name,
                     accessState = accessState(summary.account.accessActive)) }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (!state.value.signedIn || summaryToken() != token) return@launch
-                if (generation == sessionGeneration && error is ClientApiException && error.status == 401) {
+                if (generation == sessionGeneration && error is ClientApiException &&
+                    (error.status == 401 || error.code == "subscription_expired" || error.code == "device_deleted")) {
                     handleFailure(error)
                 } else {
                     state.update { it.copy(summaryError = "Не удалось загрузить данные аккаунта.") }
@@ -511,6 +514,14 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 }
             }
         }
+    }
+
+    private fun checkAccountAccess(deviceId: Long, active: Boolean) {
+        requireSameDevice(sessionDeviceId, deviceId)
+        if (!active && (account != null || profiles.isNotEmpty() || connectionPending || state.value.serviceState.started)) {
+            throw ClientApiException("subscription_expired", 403)
+        }
+        sessionDeviceId = deviceId
     }
 
     fun openAccount() { openPage(ACCOUNT_PAGE) }
@@ -618,7 +629,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 selectedProfileId != profile.id || DataStore.currentProfile.get() != profile.id
             ) return@launch
             state.update { it.copy(connectionHealth = health) }
-            if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.verified()
+            if (health == ShiftVpsConnectionHealth.Verified) recoveryBudget.renew()
             if (attempt == null || firstResponseAttempt !== attempt) return@launch
             firstResponseAttempt = null
             if (health == ShiftVpsConnectionHealth.Verified) metric("connection_quality", profile,
@@ -731,23 +742,36 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     private suspend fun verifiedConnectionToken(): String {
         val generation = sessionGeneration
         val token = currentToken() ?: throw ClientApiException("invalid_token", 401)
+        if (generation != sessionGeneration || !state.value.signedIn) throw CancellationException()
+        if (tokenOwner(token) != sessionOwner) throw ClientApiException("invalid_token", 401)
         val cached = account
         if (cached != null) requireActiveAccount(cached)
         if (cached == null || !recentVerification(accountVerifiedAt)) {
             val manifest = api.manifest(token, policy)
-            requireActiveAccount(manifest.account)
             sessionWrites.withLock {
                 if (generation != sessionGeneration || !state.value.signedIn) throw CancellationException()
-                account = manifest.account
-                policy = manifest.policy.validated()
-                accountVerifiedAt = System.currentTimeMillis()
-                cachedVerificationTime.set(accountVerifiedAt)
-                cachedAccount.set(clientJson.encodeToString(ShiftVpsAccount.serializer(), manifest.account))
-                cachedPolicy.set(clientJson.encodeToString(ShiftVpsPolicy.serializer(), policy))
+                saveVerifiedAccess(token, manifest, feedUpdated = false)
             }
         }
         if (generation != sessionGeneration || !state.value.signedIn) throw CancellationException()
         return token
+    }
+
+    // Called with sessionWrites held. Never advance the feed timestamp on a manifest-only check.
+    private suspend fun saveVerifiedAccess(token: String, manifest: ShiftVpsManifest, feedUpdated: Boolean) {
+        val owner = tokenOwner(token)
+        if (sessionOwner != owner) throw ClientApiException("invalid_token", 401)
+        requireSameDevice(sessionDeviceId, manifest.deviceId)
+        val generation = sessionGeneration
+        val verifiedAt = System.currentTimeMillis()
+        DataStore.configurationStore.edit {
+            ShiftVpsAccessCache.save(it, owner, manifest, verifiedAt, feedUpdated)
+        }
+        if (generation != sessionGeneration || sessionOwner != owner) throw CancellationException()
+        account = manifest.account
+        accountVerifiedAt = verifiedAt
+        sessionDeviceId = manifest.deviceId ?: sessionDeviceId
+        policy = manifest.policy.validated()
     }
 
     fun toggleConnection() {
@@ -840,6 +864,19 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
 
     fun logout() { logoutSession(notifyServer = true) }
 
+    private fun forgetCachedProfiles() {
+        sessionOwner = null
+        sessionDeviceId = null
+        policy = ShiftVpsPolicy()
+        account = null
+        accountVerifiedAt = 0L
+        profiles = emptyList()
+        groups = emptyList()
+        measurements.clear()
+        selectedProfileId = null
+        userSelectedServer = false
+    }
+
     private fun logoutSession(notifyServer: Boolean) {
         retryFeed.value = false
         preparationJob?.cancel()
@@ -853,13 +890,12 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         metricOwner = null
         metrics.clear()
         prepareServiceMetrics(null, policy.version)
+        // Disk cleanup can fail. The next sign-in must never inherit these in-memory profiles.
+        forgetCachedProfiles()
         loginJob?.cancel()
         connectionPending = false
         while (eventQueue.tryReceive().isSuccess) { /* Discard actions from the previous session. */ }
-        state.update { it.copy(signedIn = false, servers = emptyList(), selectedId = null, authCode = null, loading = true,
-            summary = null, summaryLoading = false, summaryError = null, accessState = ShiftVpsAccessState.Unknown,
-            accountDetails = null, accountDetailsLoading = false, accountDetailsError = null,
-            accountAction = ShiftVpsAccountActionState()) }
+        state.update { ShiftVpsUiState(loading = true, networkUnavailable = it.networkUnavailable) }
         repository.stopService()
         scope.launch {
             try {
@@ -870,21 +906,12 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 }
                 operation.withLock {
                     sessionWrites.withLock {
+                        DataStore.configurationStore.edit { ShiftVpsAccessCache.clear(it) }
                         clearManagedProfiles()
-                        cachedAccount.set("")
-                        cachedPolicy.set("")
                         managedAndroidRoutingSnapshot.set("")
-                        cachedVerificationTime.set(0L)
-                        cachedGroups.set("")
                     }
-                    account = null
-                    accountVerifiedAt = 0L
-                    profiles = emptyList()
-                    groups = emptyList()
-                    measurements.clear()
-                    selectedProfileId = null
                     metrics.clear()
-                    state.value = ShiftVpsUiState()
+                    state.update { ShiftVpsUiState(networkUnavailable = it.networkUnavailable) }
                 }
                 if (notifyServer && token != null) runCatching { api.logout(token) }
             } catch (error: Exception) {
@@ -911,6 +938,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             if (state.value.accessState == ShiftVpsAccessState.Inactive) summaryJob?.join()
             val token = currentToken() ?: return
             if (generation != sessionGeneration) return
+            if (tokenOwner(token) != sessionOwner) throw ClientApiException("invalid_token", 401)
             if (state.value.accessState == ShiftVpsAccessState.Inactive) {
                 if (profiles.isNotEmpty() || state.value.serviceState.started || connectionPending) {
                     handleFailure(ClientApiException("subscription_expired", 403))
@@ -921,10 +949,23 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             val manifest = api.manifest(token, policy)
             requireActiveAccount(manifest.account)
             if (generation != sessionGeneration) return
+            requireSameDevice(sessionDeviceId, manifest.deviceId)
             state.update { if (it.accessState == ShiftVpsAccessState.Unknown)
                 it.copy(accessState = ShiftVpsAccessState.Active, accountName = manifest.account.name)
             else it }
-            val parsed = withContext(Dispatchers.Default) { RawUpdater.parseRaw(api.feed(token)) }
+            val feed = try {
+                api.feed(token)
+            } catch (error: Exception) {
+                // A failed download does not invalidate a positive check for this exact device.
+                if (transientFeedFailure(error) && manifest.deviceId != null && profiles.isNotEmpty()) {
+                    sessionWrites.withLock {
+                        if (generation != sessionGeneration || !state.value.signedIn) return
+                        saveVerifiedAccess(token, manifest, feedUpdated = false)
+                    }
+                }
+                throw error
+            }
+            val parsed = withContext(Dispatchers.Default) { RawUpdater.parseRaw(feed) }
                 ?.takeIf { it.isNotEmpty() } ?: throw ClientApiException("invalid_feed")
             val compatible = prepareManagedFeed(parsed)
             if (generation != sessionGeneration) return
@@ -940,15 +981,9 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 if (generation != sessionGeneration) return
                 previousSelectedProfile = selectedProfileId
                 previousGroup = state.value.selectedId
+                saveVerifiedAccess(token, manifest, feedUpdated = true)
                 profiles = updatedProfiles
                 groups = manifest.serverGroups
-                account = manifest.account
-                accountVerifiedAt = System.currentTimeMillis()
-                policy = manifest.policy.validated()
-                cachedPolicy.set(clientJson.encodeToString(ShiftVpsPolicy.serializer(), policy))
-                cachedAccount.set(clientJson.encodeToString(ShiftVpsAccount.serializer(), manifest.account))
-                cachedVerificationTime.set(accountVerifiedAt)
-                cachedGroups.set(clientJson.encodeToString(ListSerializer(ShiftVpsServerGroup.serializer()), groups))
                 shouldProbe = probe || update.diff.changed > 0
             }
             if (generation != sessionGeneration || !state.value.signedIn) return
@@ -1117,7 +1152,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             if (pinned == null) {
                 selectedProfileId = clusters.firstOrNull { it.id == selected }?.let { chooseProfile(it, candidates) }
             }
-            current.copy(servers = servers, selectedId = selected)
+            current.copy(servers = servers, selectedId = selected,
+                surveyNetworkFailure = surveySuggestsNetworkChange(candidates, clusters.size))
         }
     }
 
@@ -1177,10 +1213,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 }
                 sessionWrites.withLock {
                     if (revokedGeneration != sessionGeneration) return@withLock
+                    DataStore.configurationStore.edit { ShiftVpsAccessCache.clear(it) }
                     clearManagedProfiles()
-                    cachedVerificationTime.set(0L)
-                    cachedAccount.set("")
-                    cachedGroups.set("")
                     managedAndroidRoutingSnapshot.set("")
                 }
             }
@@ -1196,10 +1230,15 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             while (eventQueue.tryReceive().isSuccess) { /* Revoked sessions cannot launch queued actions. */ }
             account = null
             accountVerifiedAt = 0L
+            if (error.status == 401) {
+                sessionOwner = null
+                sessionDeviceId = null
+                policy = ShiftVpsPolicy()
+            }
             state.update { it.copy(servers = emptyList(), selectedId = null, signedIn = error.status != 401,
                 summary = if (error.status == 401 || error.code == "device_deleted") null else it.summary,
                 summaryLoading = false, accessState = if (error.status == 401) ShiftVpsAccessState.Unknown else ShiftVpsAccessState.Inactive,
-                serverRefreshFailed = false,
+                serverRefreshFailed = false, surveyNetworkFailure = false, lastUpdatedMillis = null,
                 accountDetails = if (error.status == 401 || error.code == "device_deleted") null else it.accountDetails,
                 accountDetailsLoading = false, accountAction = ShiftVpsAccountActionState()) }
         }
@@ -1375,6 +1414,7 @@ internal class ShiftVpsAccountCoordinator(
     private val openUrl: suspend (String) -> Unit,
     private val invalidIdentity: (AccountIdentity, ClientApiException) -> Unit,
     private val signOut: (AccountIdentity) -> Unit,
+    private val accessObserved: (Long, Boolean) -> Unit = { _, _ -> },
 ) : ShiftVpsAccountActions {
     private val mutation = Mutex()
     private var refreshJob: Job? = null
@@ -1396,6 +1436,7 @@ internal class ShiftVpsAccountCoordinator(
             try {
                 val details = api.accountDetails(owner.token)
                 if (!current(owner) || requestRevision != revision) return@launch
+                accessObserved(details.currentDeviceId, details.account.accessActive)
                 detailsIdentity = owner
                 state.update { it.copy(accountDetails = details, accountName = details.account.name,
                     accessState = accessState(details.account.accessActive), accountDetailsError = null) }
@@ -1415,7 +1456,8 @@ internal class ShiftVpsAccountCoordinator(
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (!current(owner) || requestRevision != revision) return@launch
-                if (error is ClientApiException && error.status == 401) invalidIdentity(owner, error)
+                if (error is ClientApiException && (error.status == 401 || error.code == "subscription_expired" ||
+                        error.code == "device_deleted")) invalidIdentity(owner, error)
                 else state.update { it.copy(accountDetailsError = "account_details_unavailable") }
             } finally {
                 if (current(owner) && requestRevision == revision) state.update { it.copy(accountDetailsLoading = false) }

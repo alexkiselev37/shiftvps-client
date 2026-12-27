@@ -26,6 +26,7 @@
     <string name="shiftvps_connection_on">VPN включён</string>
     <string name="shiftvps_connection_verifying">Проверяем связь…</string>
     <string name="shiftvps_waiting_network">Ждём сеть</string>
+    <string name="shiftvps_try_another_network">Серверы не ответили. Попробуйте Wi-Fi или другую сеть.</string>
     <string name="shiftvps_connection_unreachable">Проблема со связью</string>
     <string name="shiftvps_connection_unreachable_hint">Проверка не прошла. Попробуйте другой сервер.</string>
     <string name="shiftvps_connecting">Подключаемся…</string>

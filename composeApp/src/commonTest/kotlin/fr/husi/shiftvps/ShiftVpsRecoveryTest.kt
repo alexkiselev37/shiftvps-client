@@ -1,6 +1,8 @@
 package fr.husi.shiftvps
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -119,11 +121,92 @@ class ShiftVpsRecoveryTest {
         clock += 120.seconds
         assertFalse(budget.reserve(1, reload = true))
         assertFalse(budget.reserve(1, reload = false))
-        budget.verified()
+        budget.renew()
         assertTrue(budget.reserve(1, reload = true))
-        budget.verified()
+        budget.renew()
         assertFalse(budget.reserve(1, reload = true))
         assertTrue(budget.reserve(2, reload = false))
+    }
+
+    @Test
+    fun handoverRearmsAStalledRouteWithoutResettingTheCooldownOrLoopingOnReload() {
+        val clock = TestTimeSource()
+        val budget = RecoveryBudget(clock)
+        val wifi = ClientNetwork(1, true)
+        val cellular = ClientNetwork(2, true)
+        budget.networkReady(wifi)
+        assertTrue(budget.reserve(1, reload = true))
+        clock += 45.seconds
+        budget.networkReady(cellular)
+        assertFalse(budget.reserve(1, reload = false))
+        clock += 45.seconds
+        assertTrue(budget.reserve(1, reload = true))
+        clock += 120.seconds
+        budget.networkReady(cellular)
+        assertFalse(budget.reserve(1, reload = true))
+        budget.networkReady(ClientNetwork(4, true))
+        assertTrue(budget.reserve(1, reload = false))
+    }
+
+    @Test
+    fun freshRouteCanReachOnlyTheSecondTestSiteInTheSelectedCountry() = runTest {
+        val latency = ShiftVpsLatency()
+        val cluster = ServerCluster(5, "Finland", listOf(1, 2), directProfileIds = listOf(1))
+        val rows = listOf(
+            ServerCandidate(1, "fi-direct", "Direct"),
+            ServerCandidate(2, "fi-relay", "Relay"),
+            ServerCandidate(3, "ee", "Estonia", 5),
+        )
+        val calls = mutableListOf<Long>()
+        val route = findRecoveryRoute(cluster, rows, 1, latency) { row, target ->
+            calls += row.profileId
+            if (row.profileId == 2L && target.testUrl != latency.testUrl) ServerProbeResult.Success(130)
+            else ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        }
+        assertEquals(2L, route)
+        assertEquals(listOf(1L, 1L, 2L, 2L), calls)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun slowPrimaryLeavesTimeForTheLastAlternative() = runTest {
+        for (size in listOf(2, 4)) {
+            val ids = (1L..size.toLong()).toList()
+            val cluster = ServerCluster(7, "Finland", ids, directProfileIds = ids.dropLast(1))
+            val rows = ids.map { ServerCandidate(it, "endpoint-$it", "FI") }
+            val start = testScheduler.currentTime
+            val route = findRecoveryRoute(cluster, rows, 1, ShiftVpsLatency(timeoutMs = 15_000)) { candidate, _ ->
+                if (candidate.profileId == ids.last()) {
+                    delay(200)
+                    ServerProbeResult.Success(200)
+                } else {
+                    delay(15_000)
+                    ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+                }
+            }
+            assertEquals(ids.last(), route)
+            assertTrue(testScheduler.currentTime - start < 30_000)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun freshRouteSearchIsBoundedAsAWholeAndRespectsCancellation() = runTest {
+        val latency = ShiftVpsLatency()
+        val cluster = ServerCluster(5, "Finland", listOf(1, 2))
+        val rows = listOf(ServerCandidate(1, "a", "One"), ServerCandidate(2, "b", "Two"))
+        var probes = 0
+        val route = findRecoveryRoute(cluster, rows, 1, latency) { _, _ ->
+            probes++
+            delay(11_000)
+            ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        }
+        assertEquals(null, route)
+        assertEquals(4, probes)
+        assertEquals(30_000L, testScheduler.currentTime)
+        assertFailsWith<CancellationException> {
+            findRecoveryRoute(cluster, rows, 1, latency) { _, _ -> throw CancellationException() }
+        }
     }
 
     @Test

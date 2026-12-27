@@ -5,16 +5,19 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 private const val FAILURE_CONFIRMATION_MS = 1_500L
 private val RECOVERY_COOLDOWN = 90.seconds
+private val ROUTE_CHECK_LIMIT = 30.seconds
 
 /** Survives a service reload, but a new manual selection starts a new attempt. */
 internal class RecoveryBudget(private val clock: TimeSource = TimeSource.Monotonic) {
     private var revision: Long? = null
+    private var network: ClientNetwork? = null
     private var lastAttempt: TimeMark? = null
     private var resetUsed = false
     private var reloadUsed = false
@@ -25,21 +28,50 @@ internal class RecoveryBudget(private val clock: TimeSource = TimeSource.Monoton
         return !reloadUsed && previous.elapsedNow() >= RECOVERY_COOLDOWN
     }
 
-    fun verified() {
+    fun renew() {
         resetUsed = false
         reloadUsed = false
+    }
+
+    /** A service reload on the same link must not rearm recovery. Keep the cooldown across handovers. */
+    fun networkReady(link: ClientNetwork) {
+        if (network != null && network != link && link.available == true) renew()
+        network = link
     }
 
     fun reserve(selection: Long, reload: Boolean): Boolean {
         if (!canAttempt(selection)) return false
         if (selection != revision) {
             revision = selection
-            verified()
+            renew()
         }
         if (reloadUsed || (!reload && resetUsed)) return false
         if (reload) reloadUsed = true else resetUsed = true
         lastAttempt = clock.markNow()
         return true
+    }
+}
+
+/** Use the same independent targets as the active check and bound the whole search, not each profile. */
+internal suspend fun findRecoveryRoute(
+    cluster: ServerCluster,
+    candidates: List<ServerCandidate>,
+    activeId: Long,
+    latency: ShiftVpsLatency,
+    probe: suspend (ServerCandidate, ShiftVpsLatency) -> ServerProbeResult,
+): Long? = withTimeoutOrNull(ROUTE_CHECK_LIMIT) {
+    // Two slow targets on the first direct profile must leave time for a backup.
+    // For oversized groups keep a useful minimum and enforce the outer deadline.
+    val targets = ShiftVpsPolicy.ALLOWED_PROBE_URLS.size
+    val perTarget = (ROUTE_CHECK_LIMIT.inWholeMilliseconds /
+        cluster.profileIds.size.coerceAtLeast(1) / targets).coerceAtLeast(1_500L)
+    val timeout = minOf(latency.timeoutMs, perTarget.toInt())
+    chooseRecoveryProfile(cluster, candidates, activeId) { candidate ->
+        probeActivePath(latency.testUrl) { url ->
+            withTimeoutOrNull(perTarget) {
+                probe(candidate, latency.copy(testUrl = url, timeoutMs = timeout))
+            } ?: ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        }
     }
 }
 

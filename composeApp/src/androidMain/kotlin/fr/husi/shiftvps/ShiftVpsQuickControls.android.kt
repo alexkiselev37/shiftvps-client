@@ -6,8 +6,6 @@ import fr.husi.database.DataStore
 import fr.husi.database.ProxyEntity
 import fr.husi.database.SagerDatabase
 import fr.husi.database.preference.int
-import fr.husi.database.preference.long
-import fr.husi.database.preference.string
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -16,15 +14,10 @@ import org.koin.core.context.GlobalContext
 
 internal data class QuickServerChoice(val name: String, val profileId: Long, val selected: Boolean)
 
-private suspend fun quickControlAccessReady(): Boolean {
-    if (platformShiftVpsTokenStore().load().isNullOrBlank()) return false
-    if (!recentVerification(DataStore.configurationStore.long("shiftvps.account_verified_at").get())) return false
-    val account = clientJson.decodeFromString<ShiftVpsAccount>(
-        DataStore.configurationStore.string("shiftvps.account").get(),
-    )
-    requireActiveAccount(account)
-    return true
-}
+private suspend fun quickControlAccess(token: String): ShiftVpsAccessCache? =
+    ShiftVpsAccessCache.load(token)?.takeIf {
+        cachedAccessState(it.account, it.verifiedAt) == ShiftVpsAccessState.Active
+    }
 
 private suspend fun quickProfiles(): List<ProxyEntity> {
     val group = SagerDatabase.groupDao.allGroups().first()
@@ -37,18 +30,13 @@ private suspend fun quickProfiles(): List<ProxyEntity> {
 /** The tile and switcher preserve the cached entitlement and managed routing checks. */
 internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = withContext(Dispatchers.IO) {
     try {
-        if (!quickControlAccessReady()) return@withContext false
-        val token = platformShiftVpsTokenStore().load()
+        val token = platformShiftVpsTokenStore().load() ?: return@withContext false
+        val saved = quickControlAccess(token) ?: return@withContext false
         val previous = DataStore.selectedProxy.get()
         val profiles = quickProfiles()
         val candidates = profiles.map { ServerCandidate(it.id, diagnosticServerId(it), it.displayName(), it.ping.takeIf { ping -> ping > 0 }) }
-        val groups = clientJson.decodeFromString<List<ShiftVpsServerGroup>>(
-            DataStore.configurationStore.string("shiftvps.server_groups").get(),
-        )
-        val cluster = serverClusters(candidates, groups).firstOrNull { profileId in it.profileIds } ?: return@withContext false
-        val policy = clientJson.decodeFromString<ShiftVpsPolicy>(
-            DataStore.configurationStore.string("shiftvps.policy").get(),
-        ).validated()
+        val cluster = serverClusters(candidates, saved.groups).firstOrNull { profileId in it.profileIds } ?: return@withContext false
+        val policy = saved.policy
         applyManagedPolicy(policy)
         val resolved = withBackgroundProcess {
             val core = GlobalContext.get().get<CoreClient>()
@@ -57,9 +45,13 @@ internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = w
                 probeManagedProfile(core, profile, policy.latency)
             }
         } ?: return@withContext false
-        if (platformShiftVpsTokenStore().load() != token || !quickControlAccessReady() ||
+        val endpoint = candidates.first { it.profileId == resolved }.endpointId
+        val profile = quickProfiles().firstOrNull {
+            it.id == resolved && diagnosticServerId(it) == endpoint
+        } ?: return@withContext false
+        val latest = quickControlAccess(token) ?: return@withContext false
+        if (!saved.sameRoutePolicy(latest) || platformShiftVpsTokenStore().load() != token ||
             DataStore.selectedProxy.get() != previous) return@withContext false
-        val profile = profiles.first { it.id == resolved }
         storeManagedAndroidRouting(profile, policy)
         DataStore.selectedProxy.set(resolved)
         DataStore.configurationStore.int("shiftvps.active_policy_version").set(policy.version)
@@ -72,18 +64,14 @@ internal suspend fun prepareManagedQuickConnection(profileId: Long): Boolean = w
 }
 
 internal suspend fun managedQuickServerChoices(): List<QuickServerChoice> = withContext(Dispatchers.IO) {
-    if (!quickControlAccessReady()) return@withContext emptyList()
+    val token = platformShiftVpsTokenStore().load() ?: return@withContext emptyList()
+    val saved = quickControlAccess(token) ?: return@withContext emptyList()
     val profiles = quickProfiles()
     val candidates = profiles.map {
         ServerCandidate(it.id, diagnosticServerId(it), it.displayName(), it.ping.takeIf { ping -> ping > 0 })
     }
-    val groups = runCatching {
-        clientJson.decodeFromString<List<ShiftVpsServerGroup>>(
-            DataStore.configurationStore.string("shiftvps.server_groups").get(),
-        )
-    }.getOrDefault(emptyList())
     val selected = DataStore.selectedProxy.get()
-    serverClusters(candidates, groups).mapNotNull { cluster ->
+    serverClusters(candidates, saved.groups).mapNotNull { cluster ->
         chooseProfile(cluster, candidates, selected)?.let { profile ->
             val flag = cluster.countryCode.takeIf { it.matches(Regex("[A-Z]{2}")) }
                 ?.map { Character.toChars(127397 + it.code).concatToString() }?.joinToString("")

@@ -39,6 +39,7 @@ data class ShiftVpsUiState(
     val error: String? = null,
     val serverRefreshFailed: Boolean = false,
     val networkUnavailable: Boolean = false,
+    val surveyNetworkFailure: Boolean = false,
     val policyVersion: Int = 1,
     val lastUpdatedMillis: Long? = null,
     val summary: ShiftVpsAccountSummary? = null,
@@ -268,6 +269,7 @@ data class ShiftVpsManifest(
     val account: ShiftVpsAccount,
     val policy: ShiftVpsPolicy,
     @SerialName("server_groups") val serverGroups: List<ShiftVpsServerGroup> = emptyList(),
+    val deviceId: Long? = null,
 )
 
 @Serializable

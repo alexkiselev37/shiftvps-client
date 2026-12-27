@@ -10,6 +10,23 @@ import javax.net.ssl.SSLException
 
 internal data class ClientNetwork(val revision: Long = 0, val available: Boolean? = null)
 
+private const val NETWORK_SETTLE_MS = 4_000L
+
+/** Cancel old probes immediately. Only the latest stable network may restart health checks. */
+internal suspend fun watchRecoveryNetwork(
+    connected: Flow<Boolean>,
+    network: Flow<ClientNetwork>,
+    recover: suspend (ClientNetwork) -> Unit,
+) {
+    combine(connected.distinctUntilChanged(), network) { active, link ->
+        link.takeIf { active && it.available != false }
+    }.distinctUntilChanged().collectLatest { link ->
+        if (link == null) return@collectLatest
+        delay(NETWORK_SETTLE_MS)
+        recover(link)
+    }
+}
+
 internal fun transientFeedFailure(error: Exception): Boolean = when (error) {
     is ClientApiException -> error.status in setOf(408, 500, 502, 503, 504)
     is SSLException -> false

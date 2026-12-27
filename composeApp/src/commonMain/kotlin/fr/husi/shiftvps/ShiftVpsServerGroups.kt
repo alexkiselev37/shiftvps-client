@@ -18,6 +18,21 @@ internal data class ServerCluster(
     val directProfileIds: List<Long> = emptyList(),
 )
 
+// Several profiles may all lead to one location. A partial survey or a local
+// configuration error is not evidence that switching networks would help.
+internal fun surveySuggestsNetworkChange(candidates: List<ServerCandidate>, locations: Int): Boolean =
+    locations >= 2 && candidates.map { it.endpointId }.distinct().size >= 2 &&
+        candidates.all { it.checked && !it.checking && it.latencyMs == null &&
+            (it.probeFailure == ServerProbeFailure.Timeout || it.probeFailure == ServerProbeFailure.Dns) }
+
+internal val ShiftVpsUiState.suggestNetworkChange: Boolean
+    get() = surveyNetworkFailure && !networkUnavailable && !refreshing && !probing &&
+        preparingServerId == null && when (serviceState) {
+            ServiceState.Connected -> connectionHealth == ShiftVpsConnectionHealth.Unreachable
+            ServiceState.Stopped, ServiceState.Idle -> true
+            else -> false
+        }
+
 internal fun managedServiceProfileId(
     state: ServiceState, requested: Long, current: Long, managedIds: Set<Long>,
 ): Long? = when (state) {
