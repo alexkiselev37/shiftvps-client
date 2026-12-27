@@ -32,13 +32,20 @@ internal class ClientMetricOutbox private constructor(
         if (this.owner != owner) { clear(); this.owner = owner }
         prune(now)
         items.add(QueuedClientMetric(UUID.randomUUID().toString(), occurredAt, metric))
-        while (items.size > MAX_ITEMS) items.removeAt(items.indexOfFirst { it.id !in inFlightIds })
+        if (items.size > MAX_ITEMS) {
+            // Drop routine background measurements before any report about a user action or recovery.
+            val sample = items.indexOfFirst { it.metric.event == "latency_sample" && it.id !in inFlightIds }
+            items.removeAt(if (sample >= 0) sample else items.indexOfFirst { it.id !in inFlightIds })
+        }
     }
 
     fun peek(owner: String, now: Long): List<QueuedClientMetric> {
         prune(now)
         if (this.owner != owner) return emptyList()
-        if (inFlightIds.isEmpty()) inFlightIds = items.take(BATCH_SIZE).map { it.id }
+        if (inFlightIds.isEmpty()) {
+            // Stable ordering keeps failure/recovery pairs chronological. Never reorder an ambiguous send.
+            inFlightIds = items.sortedBy { it.metric.event == "latency_sample" }.take(BATCH_SIZE).map { it.id }
+        }
         return inFlightIds.mapNotNull { id -> items.firstOrNull { it.id == id } }
     }
 

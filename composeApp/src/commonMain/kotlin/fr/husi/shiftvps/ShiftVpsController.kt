@@ -115,6 +115,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
     // A summary can revoke access while sync awaits it. Never join a job under this lock.
     private val sessionWrites = Mutex()
     private var surveyJob: Job? = null
+    private var routeRefreshJob: Job? = null
+    private var pendingRoute: RouteRefresh? = null
     private var preparationJob: Job? = null
     private val network = MutableStateFlow(ClientNetwork())
     private val retryFeed = MutableStateFlow(false)
@@ -202,6 +204,12 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             }
         }
         scope.launch {
+            watchHandoverSurveys(network, state, needsSurvey = {
+                policy.latency.probeOnLaunch && !connectionPending && !connectionPreparation.isLocked &&
+                    surveyJob?.isActive != true && candidates().any { !it.checked }
+            }, survey = ::surveySafely)
+        }
+        scope.launch {
             retryFeedWhenOnline(retryFeed, network) {
                 if (retryFeed.value && state.value.signedIn && !state.value.refreshing && network.value.available != false) {
                     // A successful refresh clears retryFeed. Let it finish writing the cache.
@@ -232,6 +240,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                         recordFirstResponseFailure("network_unreachable")
                     }
                 }
+                if (!status.state.started) cancelRouteRefresh()
                 if (!status.state.connected && previous.connected) clearSpeedTest()
                 if (status.state.connected && !previous.connected) checkFirstResponse()
                 publishProfiles()
@@ -297,7 +306,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                 state.value.signedIn && state.value.accessState == ShiftVpsAccessState.Active &&
                 state.value.serviceState == ServiceState.Connected && BackendState.status.value.state.connected &&
                 !connectionPending && state.value.preparingServerId == null
-            if (!current() || connectionPreparation.isLocked || surveyJob?.isActive == true) continue
+            if (!current() || connectionPreparation.isLocked || routeRefreshJob?.isActive == true || surveyJob?.isActive == true) continue
             val snapshot = candidates()
             val cluster = serverClusters(snapshot, groups).firstOrNull { it.id == groupId } ?: continue
             if (profileId !in cluster.profileIds) continue
@@ -348,7 +357,9 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                     } else {
                         val selected = profiles.firstOrNull { it.id == replacement } ?: continue
                         if (!isManagedProfileCompatible(selected)) continue
-                        reloadManagedRoute(groupId, selected, token, ::current) {
+                        reloadManagedRoute(groupId, selected, token, {
+                            current() && cluster.matchesCheckedRoute(replacement, snapshot, candidates(), groups)
+                        }) {
                             recoveryBudget.reserve(revision, reload = true)
                         }
                     }
@@ -659,6 +670,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         val profileId = chooseProfile(row, candidates) ?: return
         if (state.value.selectedId == id) return
         val revision = ++serverSelectionRevision
+        cancelRouteRefresh()
         surveyJob?.cancel()
         state.update { it.copy(preparingServerId = null) }
         clearFirstResponse()
@@ -748,6 +760,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         if (cached != null) requireActiveAccount(cached)
         if (cached == null || !recentVerification(accountVerifiedAt)) {
             val manifest = api.manifest(token, policy)
+            requireActiveAccount(manifest.account)
             sessionWrites.withLock {
                 if (generation != sessionGeneration || !state.value.signedIn) throw CancellationException()
                 saveVerifiedAccess(token, manifest, feedUpdated = false)
@@ -786,6 +799,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         }
         if (state.value.serviceState.canStop) {
             serverSelectionRevision++
+            cancelRouteRefresh()
             connectionRequestId = null
             clearFirstResponse()
             clearSpeedTest()
@@ -881,6 +895,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         retryFeed.value = false
         preparationJob?.cancel()
         surveyJob?.cancel()
+        cancelRouteRefresh()
         serverSelectionRevision++
         sessionGeneration++
         clearFirstResponse()
@@ -930,7 +945,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         }
         if (!operation.tryLock()) return
         var shouldProbe = false
-        var reconcile: (suspend () -> Unit)? = null
+        var reconcile: RouteRefresh? = null
         val generation = sessionGeneration
         state.update { it.copy(refreshing = true) }
         try {
@@ -993,12 +1008,12 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             }
             publishProfiles()
             retryFeed.value = false
-            if (previousSelectedProfile != null && state.value.serviceState.started &&
-                endpointChanged(previousSelectedProfile, oldEndpoints, candidates())) {
-                val revision = serverSelectionRevision
-                val oldId = previousSelectedProfile
-                val oldGroup = previousGroup
-                reconcile = { reconcileChangedRoute(oldId, oldGroup, token, generation, revision) }
+            if (previousSelectedProfile != null && state.value.serviceState.started) {
+                reconcile = pendingRoute?.takeIf {
+                    it.stillSelected(previousSelectedProfile, generation, serverSelectionRevision)
+                } ?: if (endpointChanged(previousSelectedProfile, oldEndpoints, candidates())) {
+                    RouteRefresh(previousSelectedProfile, previousGroup, generation, serverSelectionRevision)
+                } else null
             }
             metric("feed_updated")
         } catch (error: Exception) {
@@ -1018,50 +1033,84 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             state.update { it.copy(refreshing = false) }
             operation.unlock()
         }
-        try {
-            reconcile?.invoke()
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            if (generation == sessionGeneration) handleFailure(error)
+        reconcile?.let { replacement ->
+            surveyJob?.cancel()
+            routeRefreshJob?.cancel()
+            pendingRoute = replacement
+            routeRefreshJob = scope.launch {
+                try {
+                    reconcileChangedRoute(replacement)
+                    if (isActive && pendingRoute === replacement) pendingRoute = null
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    if (generation == sessionGeneration && isActive) {
+                        if (transientFeedFailure(error)) retryFeed.value = true
+                        handleFailure(error)
+                    }
+                }
+            }
         }
         if (generation == sessionGeneration && shouldProbe) surveySafely()
     }
 
-    private suspend fun reconcileChangedRoute(
-        oldId: Long, oldGroup: Long?, token: String, generation: Int, revision: Long,
-    ) {
+    private fun cancelRouteRefresh() {
+        pendingRoute = null
+        routeRefreshJob?.cancel()
+    }
+
+    private suspend fun reconcileChangedRoute(rotation: RouteRefresh) {
+        val (oldId, oldGroup) = rotation
         // Wait outside the feed lock. A manual change must be able to finish first.
         if (state.value.serviceState == ServiceState.Connecting) {
             withTimeoutOrNull(policy.connectTimeoutMs.toLong()) {
                 state.first { it.serviceState != ServiceState.Connecting }
             } ?: return
         }
-        connectionPreparation.withLock {
-            fun current() = generation == sessionGeneration && revision == serverSelectionRevision &&
-                state.value.accessState == ShiftVpsAccessState.Active && state.value.serviceState.connected &&
-                selectedProfileId == oldId && state.value.preparingServerId == null
-            if (!current() || DataStore.currentProfile.get() != oldId || !current()) return
-            val cluster = serverClusters(candidates(), groups).firstOrNull { it.id == oldGroup }
-            if (cluster != null) {
-                val replacement = try {
-                    prepareConnectionProfile(cluster, ::current, allowUnverified = false)
-                } catch (error: CancellationException) {
-                    if (!currentCoroutineContext().isActive) throw error
-                    return
+        val context = currentCoroutineContext()
+        fun current() = context.isActive && rotation.stillSelected(selectedProfileId, sessionGeneration, serverSelectionRevision) &&
+            state.value.signedIn && state.value.accessState == ShiftVpsAccessState.Active &&
+            state.value.serviceState.connected && state.value.preparingServerId == null
+        fun unavailable() {
+            state.update { it.copy(error = "Сервер больше недоступен. Выберите другой сервер.") }
+            repository.stopService()
+        }
+        if (!current() || DataStore.currentProfile.get() != oldId || !current()) return
+        // A removed location cannot authorize a move to a different country, even while offline.
+        if (serverClusters(candidates(), groups).none { it.id == oldGroup }) return unavailable()
+        reconcileOnStableLink(network) { link ->
+            connectionPreparation.withLock {
+                fun valid() = current() && link == network.value
+                if (!valid() || DataStore.currentProfile.get() != oldId || !valid()) return@withLock false
+                val token = verifiedConnectionToken()
+                if (!valid()) return@withLock false
+                val snapshot = candidates()
+                val cluster = serverClusters(snapshot, groups).firstOrNull { it.id == oldGroup }
+                if (cluster == null) {
+                    unavailable()
+                    return@withLock true
                 }
-                val profile = profiles.firstOrNull { it.id == replacement }
-                if (profile != null && isManagedProfileCompatible(profile) &&
-                    reloadManagedRoute(cluster.id, profile, token, ::current)) return
-            }
-            if (current()) {
-                state.update { it.copy(error = "Сервер больше недоступен. Выберите другой сервер.") }
-                repository.stopService()
+                val next = findRecoveryRoute(cluster, snapshot, null, policy.latency) { candidate, target ->
+                    val profile = profiles.firstOrNull { it.id == candidate.profileId }
+                    if (!valid() || profile == null || candidate.endpointId != diagnosticServerId(profile) ||
+                        !isManagedProfileCompatible(profile)) ServerProbeResult.Inconclusive(ServerProbeFailure.Setup)
+                    else probeManagedProfile(core, profile, target)
+                }
+                if (!valid()) return@withLock false
+                val profile = profiles.firstOrNull { it.id == next }
+                if (profile != null && isManagedProfileCompatible(profile)) {
+                    account?.let { requireActiveAccount(it) }
+                    return@withLock reloadManagedRoute(cluster.id, profile, token, {
+                        valid() && cluster.matchesCheckedRoute(profile.id, snapshot, candidates(), groups)
+                    })
+                }
+                if (valid()) unavailable()
+                false
             }
         }
     }
 
     private suspend fun surveySafely() = coroutineScope {
-        if (state.value.accessState != ShiftVpsAccessState.Active || connectionPreparation.isLocked ||
+        if (state.value.accessState != ShiftVpsAccessState.Active || pendingRoute != null || connectionPreparation.isLocked ||
             surveyJob?.isActive == true) return@coroutineScope
         surveyJob = launch {
             try { probeProfiles() }
@@ -1199,6 +1248,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             val caller = currentCoroutineContext()[Job]
             summaryJob?.takeUnless { it === caller }?.cancel()
             surveyJob?.takeUnless { it === caller }?.cancel()
+            routeRefreshJob?.takeUnless { it === caller }?.cancel()
+            pendingRoute = null
             accountCoordinator.reset()
             connectionPending = false
             connectionRequestId = null

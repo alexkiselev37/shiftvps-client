@@ -149,6 +149,45 @@ class ShiftVpsRecoveryTest {
     }
 
     @Test
+    fun rotationNeverFollowsAReusedIdIntoANewSessionOrAnotherLocation() {
+        val target = RouteRefresh(1, 23, 4, 17)
+        assertTrue(target.stillSelected(1, 4, 17))
+        assertFalse(target.stillSelected(1, 5, 17))
+        assertFalse(target.stillSelected(1, 4, 18))
+        assertFalse(target.stillSelected(2, 4, 17))
+        val direct = ServerCandidate(1, "a".repeat(64), "FI")
+        val backup = ServerCandidate(2, "b".repeat(64), "FI 2")
+        val rows = listOf(direct, backup)
+        val group = ShiftVpsServerGroup("fi", "FI", rows.map { it.endpointId })
+        val cluster = serverClusters(rows, listOf(group)).single()
+        assertTrue(cluster.matchesCheckedRoute(2, rows, listOf(direct, backup.copy(latencyMs = 42)), listOf(group)))
+        val repointed = backup.copy(endpointId = "c".repeat(64))
+        val newGroup = group.copy(endpointIds = listOf(direct.endpointId, repointed.endpointId))
+        assertFalse(cluster.matchesCheckedRoute(2, rows, listOf(direct, repointed), listOf(newGroup)))
+        assertFalse(cluster.matchesCheckedRoute(2, rows, rows, listOf(group.copy(id = "ee"))))
+        assertFalse(cluster.matchesCheckedRoute(2, rows, listOf(direct), listOf(group)))
+    }
+
+    @Test
+    fun rotationChecksTheNewDirectProfileAgainstBothSitesBeforeAnyRelay() = runTest {
+        val latency = ShiftVpsLatency()
+        val cluster = ServerCluster(5, "Finland", listOf(2, 3), directProfileIds = listOf(3))
+        val rows = listOf(ServerCandidate(1, "old", "Archived"), ServerCandidate(2, "relay", "Relay", 1),
+            ServerCandidate(3, "new", "Direct"))
+        val calls = mutableListOf<Long>()
+        val next = findRecoveryRoute(cluster, rows, null, latency) { row, target ->
+            calls += row.profileId
+            if (target.testUrl == latency.testUrl) ServerProbeResult.Inconclusive(ServerProbeFailure.Dns)
+            else ServerProbeResult.Success(210)
+        }
+        assertEquals(3L, next)
+        assertEquals(listOf(3L, 3L), calls)
+        assertEquals(null, findRecoveryRoute(cluster, rows, null, latency) { _, _ ->
+            ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
+        })
+    }
+
+    @Test
     fun freshRouteCanReachOnlyTheSecondTestSiteInTheSelectedCountry() = runTest {
         val latency = ShiftVpsLatency()
         val cluster = ServerCluster(5, "Finland", listOf(1, 2), directProfileIds = listOf(1))

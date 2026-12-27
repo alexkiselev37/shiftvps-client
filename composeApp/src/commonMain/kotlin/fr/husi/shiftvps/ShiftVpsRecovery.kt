@@ -56,7 +56,7 @@ internal class RecoveryBudget(private val clock: TimeSource = TimeSource.Monoton
 internal suspend fun findRecoveryRoute(
     cluster: ServerCluster,
     candidates: List<ServerCandidate>,
-    activeId: Long,
+    activeId: Long?,
     latency: ShiftVpsLatency,
     probe: suspend (ServerCandidate, ShiftVpsLatency) -> ServerProbeResult,
 ): Long? = withTimeoutOrNull(ROUTE_CHECK_LIMIT) {
@@ -66,13 +66,15 @@ internal suspend fun findRecoveryRoute(
     val perTarget = (ROUTE_CHECK_LIMIT.inWholeMilliseconds /
         cluster.profileIds.size.coerceAtLeast(1) / targets).coerceAtLeast(1_500L)
     val timeout = minOf(latency.timeoutMs, perTarget.toInt())
-    chooseRecoveryProfile(cluster, candidates, activeId) { candidate ->
+    suspend fun check(candidate: ServerCandidate): ServerProbeResult =
         probeActivePath(latency.testUrl) { url ->
             withTimeoutOrNull(perTarget) {
                 probe(candidate, latency.copy(testUrl = url, timeoutMs = timeout))
             } ?: ServerProbeResult.Inconclusive(ServerProbeFailure.Timeout)
         }
-    }
+    // A feed rotation can replace even the database ID. Never reuse the retired endpoint.
+    if (activeId == null) chooseConnectionProfile(cluster, candidates, allowUnverified = false, probe = ::check)
+    else chooseRecoveryProfile(cluster, candidates, activeId, ::check)
 }
 
 /** An HTTP check can fail while users are already receiving data through the tunnel. */
@@ -101,6 +103,20 @@ internal suspend fun confirmActivePath(
 /** Database IDs may be retained when a feed replaces the endpoint under a familiar name. */
 internal fun endpointChanged(id: Long, previous: Map<Long, String>, next: List<ServerCandidate>): Boolean =
     next.none { it.profileId == id && it.endpointId == previous[id] }
+
+/** A second refresh can replace the backup while the first one is being tested. Keep the original country. */
+internal data class RouteRefresh(val profile: Long, val group: Long?, val generation: Int, val revision: Long) {
+    fun stillSelected(profileId: Long?, session: Int, selection: Long): Boolean =
+        profile == profileId && generation == session && revision == selection
+}
+
+internal fun ServerCluster.matchesCheckedRoute(
+    id: Long, checked: List<ServerCandidate>, current: List<ServerCandidate>, groups: List<ShiftVpsServerGroup>,
+): Boolean {
+    val candidate = checked.firstOrNull { it.profileId == id && id in profileIds } ?: return false
+    return current.any { it.profileId == id && it.endpointId == candidate.endpointId } &&
+        this in serverClusters(current, groups)
+}
 
 /** Called under the session write lock. Do not spend a recovery attempt on stale measurements. */
 internal suspend fun commitRouteChange(

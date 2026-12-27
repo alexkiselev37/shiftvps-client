@@ -49,6 +49,34 @@ class ShiftVpsMetricOutboxTest {
     }
 
     @Test
+    fun `automatic latency probes cannot crowd out feed failure and recovery`() {
+        val queue = ClientMetricOutbox.decode("", now)
+        val failure = metric().copy(event = "feed_update_failed", latencyMs = null, serverId = null, errorCode = "dns")
+        val recovery = failure.copy(event = "feed_updated", errorCode = null)
+        queue.append(owner, failure, now)
+        repeat(150) { queue.append(owner, metric(it), now + 1) }
+        queue.append(owner, recovery, now + 2)
+        val first = queue.peek(owner, now + 2)
+        assertEquals(20, first.size)
+        assertEquals(listOf(failure, recovery), first.take(2).map { it.metric })
+        assertEquals((52..69).toList(), first.drop(2).map { it.metric.latencyMs })
+    }
+
+    @Test
+    fun `urgent reports do not mutate a batch awaiting acknowledgement`() {
+        val queue = ClientMetricOutbox.decode("", now)
+        repeat(40) { queue.append(owner, metric(it), now) }
+        val first = queue.peek(owner, now)
+        val quality = metric().copy(event = "connection_quality")
+        queue.append(owner, quality, now + 1)
+        repeat(120) { queue.append(owner, metric(it), now + 1) }
+        val retry = ClientMetricOutbox.decode(queue.encode(), now + 1)
+        assertEquals(first, retry.peek(owner, now + 1))
+        retry.acknowledge(owner, first.map { it.id }.toSet())
+        assertEquals(quality, retry.peek(owner, now + 1).first().metric)
+    }
+
+    @Test
     fun `an acknowledged retry removes only that batch and cannot drop newly appended events`() {
         val queue = ClientMetricOutbox.decode("", now)
         queue.append(owner, metric(10), now)

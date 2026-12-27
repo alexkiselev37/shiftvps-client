@@ -3,6 +3,7 @@ package fr.husi.repository
 import fr.husi.Key
 import fr.husi.bg.BackendState
 import fr.husi.bg.ServiceState
+import fr.husi.core.CoreClient
 import fr.husi.database.DataStore
 import fr.husi.database.ProfileManager
 import fr.husi.database.ProxyGroup
@@ -18,6 +19,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.koin.core.context.loadKoinModules
+import org.koin.dsl.module
 import java.io.File
 import java.io.IOException
 import kotlin.io.path.createTempDirectory
@@ -37,10 +40,12 @@ class CoreHostControllerTest : HusiKoinTest() {
 
     private lateinit var tempDir: File
     private lateinit var repository: DesktopRepository
-    private lateinit var fakeClient: FakeCoreClient
+    private val fakeClient = FakeCoreClient()
     private lateinit var controller: CoreHostController
 
     override suspend fun postStartKoin() {
+        // Status observers resolve the client via Koin independently of the controller's factory.
+        loadKoinModules(module { single<CoreClient> { fakeClient } })
         DataStore.configurationStore.reset()
         SagerDatabase.proxyDao.reset()
         SagerDatabase.groupDao.reset()
@@ -55,7 +60,6 @@ class CoreHostControllerTest : HusiKoinTest() {
     fun setUp() {
         tempDir = createTempDirectory("husi-core-host").toFile()
         repository = FakeDesktopRepository(tempDir)
-        fakeClient = FakeCoreClient()
         controller = CoreHostController(
             repository,
             resolveCoreClient = { fakeClient },
