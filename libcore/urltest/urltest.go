@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/sagernet/sing-anytls"
@@ -143,6 +144,12 @@ func Run(
 func Measure(ctx context.Context, link string, detour N.Dialer, flags Flags) (uint16, error) {
 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
 	if isMultiplexOutbound && multiplexOutbound.MultiplexEnabled() {
+		// Each Naive UDP probe opens its own association and QUIC session.
+		// A second handshake can time out even when the first request succeeded.
+		if multiplexOutbound.Type() == C.TypeNaive && flags&UnifiedDelay == 0 &&
+			(strings.HasPrefix(link, schemeHTTP3+"://") || strings.HasPrefix(link, schemeQUIC+"://")) {
+			return measure(ctx, link, detour, flags)
+		}
 		_, err := measure(contextWithKeepSession(ctx), link, detour, flags)
 		if err != nil {
 			return 0, err

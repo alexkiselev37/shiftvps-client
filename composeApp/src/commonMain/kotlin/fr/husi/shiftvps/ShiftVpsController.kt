@@ -689,6 +689,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
         state.update { it.copy(preparingServerId = id, error = null) }
         preparationJob = scope.launch {
             connectionPreparation.withLock {
+                var attemptedProfile: ProxyEntity? = null
                 fun current() = generation == sessionGeneration && revision == serverSelectionRevision &&
                     state.value.signedIn && state.value.accessState == ShiftVpsAccessState.Active &&
                     state.value.serviceState.canStop
@@ -697,8 +698,10 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                     val token = verifiedConnectionToken()
                     if (!current()) return@withLock
                     applyManagedPolicy(policy)
-                    val resolved = prepareConnectionProfile(row, candidates, ::current) ?: throw ClientApiException("no_server")
+                    val resolved = prepareConnectionProfile(row, candidates, ::current) { attemptedProfile = it }
+                        ?: throw ClientApiException("no_server")
                     val selected = profiles.firstOrNull { it.id == resolved } ?: throw ClientApiException("no_server")
+                    attemptedProfile = selected
                     if (!isManagedProfileCompatible(selected)) throw ClientApiException("unsupported_transport")
                     val switched = reloadManagedRoute(id, selected, token, {
                         current() && row.matchesCheckedRoute(resolved, candidates, this@ShiftVpsController.candidates(), groups)
@@ -709,7 +712,8 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
                     if (error is CancellationException) throw error
                     if (generation != sessionGeneration || revision != serverSelectionRevision) return@withLock
                     handleFailure(error)
-                    metric("connect_failed", errorCode = diagnosticCode(error))
+                    // A failed switch leaves the old route active. It did not cause this failure.
+                    metric("connect_failed", profile = attemptedProfile, errorCode = diagnosticCode(error))
                 } finally {
                     if (revision == serverSelectionRevision) state.update { it.copy(preparingServerId = null) }
                 }
@@ -1130,6 +1134,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
 
     private suspend fun prepareConnectionProfile(
         cluster: ServerCluster, snapshot: List<ServerCandidate>, current: () -> Boolean,
+        onProbe: (ProxyEntity) -> Unit = {},
     ): Long? {
         if (!current()) throw CancellationException()
         return chooseConnectionProfile(cluster, snapshot) { candidate ->
@@ -1138,6 +1143,7 @@ class ShiftVpsController : AutoCloseable, ShiftVpsAccountActions {
             if (diagnosticServerId(profile) != candidate.endpointId || profile.requireBean().isGamingProfile() != candidate.gaming) {
                 throw ClientApiException("no_server")
             }
+            onProbe(profile)
             val result = probeSelectableProfile(core, profile, policy.latency)
             if (!current()) throw CancellationException()
             measurements[profile.id] = candidate.copy(latencyMs = (result as? ServerProbeResult.Success)?.latencyMs,
